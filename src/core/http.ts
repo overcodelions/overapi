@@ -5,9 +5,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_RESPONSE_LIMIT, fillVars, type EnvDef, type ParamDef, type ToolDef } from '../shared/project';
+import { DEFAULT_RESPONSE_LIMIT, fillTemplate, fillVars, hostVars, movesHost, type EnvDef, type ParamDef, type ToolDef } from '../shared/project';
 import type { VarSource } from './vars';
-import { isLocalHttps, localFetch, nodeFetch } from './localFetch';
+import { BODY_CAP, isLocalHttps, localFetch, nodeFetch } from './localFetch';
 import { oauthKey } from './oauth';
 import { commandKey } from './commandToken';
 import { buildEnvelope, readEnvelope, readXml } from '../shared/soap';
@@ -91,16 +91,15 @@ export function buildRequest(
   opts: { files?: FileRule; argSecrets?: boolean } = {},
 ): BuiltRequest {
   const secrets: string[] = [];
+  const secret = (name: string) => {
+    const value = vars(name) ?? '';
+    if (value) secrets.push(value);
+    return value;
+  };
   // String values may hold {{kept}} values and ${SECRETS} (a login's
-  // password) — filled here, and the secrets scrubbed from what is shown.
-  const fillArg = (v: string) =>
-    opts.argSecrets === false
-      ? fillVars(v, env, runtime)
-      : fillVars(v, env, runtime).replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_, name: string) => {
-          const value = vars(name) ?? '';
-          if (value) secrets.push(value);
-          return value;
-        });
+  // password) — filled here in one pass, and the secrets scrubbed from what
+  // is shown. A {{value}} that reads `${…}` stays as written.
+  const fillArg = (v: string) => fillTemplate(v, env, runtime, opts.argSecrets === false ? undefined : secret);
   const args: Record<string, unknown> = Object.fromEntries(Object.entries(rawArgs).map(([k, v]) => [k, typeof v === 'string' && (v.includes('{{') || v.includes('${')) ? fillArg(v) : v]));
   // An argument left out takes its default (a shared value moved to the environment).
   const defaulted = new Set<string>();
@@ -114,9 +113,17 @@ export function buildRequest(
 
   let path = tool.path;
   for (const p of tool.params.filter((x) => x.in === 'path')) {
-    path = path.replaceAll(`{${p.name}}`, encodeURIComponent(String(args[p.name])));
+    const v = String(args[p.name]);
+    // `.` and `..` are path steps once in the URL, %2E or not: /orders/.. is /.
+    if (/^\.{1,2}$/.test(v)) throw new ArgumentError(`${p.name} can't be "${v}".`);
+    path = path.replaceAll(`{${p.name}}`, encodeURIComponent(v));
   }
   if (!env.baseUrl) throw new ArgumentError(`The "${env.name}" environment has no base URL.`);
+  // A value in the host part may only be a host: never `@evil.example`.
+  for (const name of hostVars(env.baseUrl)) {
+    const v = runtime?.[name] ?? env.vars?.[name];
+    if (v !== undefined && movesHost(v)) throw new ArgumentError(`{{${name}}} can't be filled into the "${env.name}" base URL's host: it would send the request somewhere else.`);
+  }
   const base = fillVars(env.baseUrl, env, runtime).replace(/\/+$/, '');
   path = fillVars(path, env, runtime);
   let url: URL;
@@ -134,12 +141,7 @@ export function buildRequest(
   }
 
   const headers: Record<string, string> = { accept: 'application/json, */*;q=0.5', 'user-agent': 'overapi' };
-  const fillHeader = (v: string) =>
-    fillVars(v, env, runtime).replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_, name: string) => {
-      const value = vars(name) ?? '';
-      if (value) secrets.push(value);
-      return value;
-    });
+  const fillHeader = (v: string) => fillTemplate(v, env, runtime, secret);
   // The environment's headers, then this request's own on top.
   for (const [k, v] of Object.entries(env.headers ?? {})) headers[k.toLowerCase()] = fillHeader(v);
   for (const [k, v] of Object.entries(tool.headers ?? {})) headers[k.toLowerCase()] = fillHeader(v);
@@ -264,7 +266,7 @@ export function buildRequest(
   // and ${VARS}; the passphrase is a secret.
   let tls: BuiltRequest['tls'];
   if (env.tls && url.protocol === 'https:') {
-    const file = (f?: string) => (f?.trim() ? home(fillVars(f.trim(), env, runtime).replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_, n: string) => vars(n) ?? '')) : undefined);
+    const file = (f?: string) => (f?.trim() ? home(fillTemplate(f.trim(), env, runtime, (n) => vars(n) ?? '')) : undefined);
     const passphrase = env.tls.passphraseVar ? vars(env.tls.passphraseVar) : undefined;
     if (passphrase) secrets.push(passphrase);
     tls = { cert: file(env.tls.certFile), key: file(env.tls.keyFile), pfx: file(env.tls.pfxFile), ca: file(env.tls.caFile), passphrase };
@@ -321,6 +323,31 @@ export const describeParts = (parts: Part[]) => parts.map((p) => (p.file ? `${p.
 
 /// The most of a response the app will show a person.
 const FULL_LIMIT = 5_000_000;
+const MAX_REDIRECTS = 5;
+
+/// A response body, read no further than BODY_CAP bytes: an endless or
+/// huge answer can't fill memory.
+async function readCapped(res: Response): Promise<{ raw: string; cut: boolean; bytes: number }> {
+  if (!res.body) return { raw: '', cut: false, bytes: 0 };
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  let cut = false;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (bytes + value.byteLength > BODY_CAP) {
+      chunks.push(value.subarray(0, BODY_CAP - bytes));
+      bytes = BODY_CAP;
+      cut = true;
+      await reader.cancel().catch(() => undefined);
+      break;
+    }
+    chunks.push(value);
+    bytes += value.byteLength;
+  }
+  return { raw: Buffer.concat(chunks).toString('utf8'), cut, bytes };
+}
 
 export interface CallResult {
   ok: boolean;
@@ -352,6 +379,7 @@ export async function send(req: BuiltRequest, opts: { limit?: number; timeoutMs?
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 30_000);
   let res: Response;
+  let redirectNote = '';
   try {
     let body: string | Uint8Array | undefined = req.body;
     const headers = { ...req.headers };
@@ -361,7 +389,35 @@ export async function send(req: BuiltRequest, opts: { limit?: number; timeoutMs?
       headers['content-type'] = enc.type;
     }
     const doFetch = opts.fetchImpl ?? (req.tls ? nodeFetch(readTls(req.tls, req.url)) : localFetch);
-    res = await doFetch(req.url, { method: req.method, headers, body: body as BodyInit | undefined, signal: controller.signal, redirect: 'follow' });
+    // Redirects followed by hand, and only within the same origin: the
+    // sign-in headers, ${SECRET}s and body were meant for this one place —
+    // not another host, nor the same one over plain http.
+    let url = req.url;
+    let method = req.method;
+    for (let hop = 0; ; hop++) {
+      res = await doFetch(url, { method, headers, body: body as BodyInit | undefined, signal: controller.signal, redirect: 'manual' });
+      const loc = res.status >= 300 && res.status < 400 && res.status !== 304 ? res.headers.get('location') : null;
+      if (!loc || hop >= MAX_REDIRECTS) break;
+      let next: URL;
+      try {
+        next = new URL(loc, url);
+      } catch {
+        break;
+      }
+      if (next.origin !== new URL(url).origin) {
+        redirectNote = ` — not followed to ${next.origin}: overapi follows redirects only within ${new URL(url).origin}`;
+        break;
+      }
+      await res.body?.cancel().catch(() => undefined);
+      // 303 (and 301/302 after a POST) asks for the new address with a GET.
+      if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === 'POST')) {
+        if (method !== 'HEAD') method = 'GET';
+        body = undefined;
+        delete headers['content-type'];
+        delete headers['content-length'];
+      }
+      url = next.toString();
+    }
   } catch (e) {
     clearTimeout(timer);
     const err = e as Error & { cause?: { code?: string } };
@@ -369,13 +425,15 @@ export async function send(req: BuiltRequest, opts: { limit?: number; timeoutMs?
     const reason = err.name === 'AbortError' ? `no answer after ${Math.round((opts.timeoutMs ?? 30_000) / 1000)} s` : (err.cause?.code ?? err.message);
     throw new Error(scrub(`Could not reach ${new URL(req.url).origin}: ${reason}.`, req.secrets));
   }
-  const raw = await res.text().finally(() => clearTimeout(timer));
+  const { raw, cut, bytes } = await readCapped(res).finally(() => clearTimeout(timer));
   const contentType = res.headers.get('content-type') ?? '';
   let text = raw;
   let json: unknown;
   let ok = res.ok;
-  let statusText = res.statusText;
-  if (/json/i.test(contentType) || looksLikeJson(raw)) {
+  let statusText = res.statusText + redirectNote;
+  if (cut) {
+    // Past the cap: kept as text — half a JSON document isn't one.
+  } else if (/json/i.test(contentType) || looksLikeJson(raw)) {
     try {
       json = JSON.parse(raw);
       // Compact: every character is context the agent pays for. The app
@@ -412,7 +470,8 @@ export async function send(req: BuiltRequest, opts: { limit?: number; timeoutMs?
     }
   }
   text = scrub(text, req.secrets);
-  const truncated = text.length > limit;
+  if (cut) text += `\n… [stopped reading at ${BODY_CAP} bytes]`;
+  const truncated = cut || text.length > limit;
   // People see all of it (up to a sane size); agents get the cut.
   const full = truncated ? text.slice(0, FULL_LIMIT) : undefined;
   if (truncated) text = `${text.slice(0, limit)}\n… [cut at ${limit} of ${text.length} characters — narrow the request with its filters or paging]`;
@@ -426,7 +485,7 @@ export async function send(req: BuiltRequest, opts: { limit?: number; timeoutMs?
     truncated,
     full,
     headers: Object.fromEntries([...res.headers.entries()].map(([k, v]) => [k.toLowerCase(), scrub(v, req.secrets)])),
-    bytes: Buffer.byteLength(raw),
+    bytes,
     json,
     request: shown(req),
   };
@@ -445,9 +504,9 @@ export function scrub(text: string, secrets: string[]): string {
   let out = text;
   for (const s of secrets) {
     if (!s) continue;
-    out = out.split(s).join('•••');
-    const enc = encodeURIComponent(s);
-    if (enc !== s) out = out.split(enc).join('•••');
+    // As sent, URL-encoded, inside a JSON string, and base64 — the ways an
+    // API commonly echoes a value back.
+    for (const form of new Set([s, encodeURIComponent(s), JSON.stringify(s).slice(1, -1), Buffer.from(s).toString('base64')])) if (form) out = out.split(form).join('•••');
   }
   return out;
 }

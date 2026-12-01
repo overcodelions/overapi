@@ -150,7 +150,10 @@ async function runBefore(project: Project, tool: ToolDef, env: EnvDef, deps: Cal
 export async function callTool(project: Project, tool: ToolDef, env: EnvDef, args: Record<string, unknown>, deps: CallDeps & { limit?: number }, depth = 0): Promise<CallOutcome> {
   // Not approved (new, or changed outside the app): nothing secret goes out.
   const held = deps.blocked?.();
-  if (held && usesSecrets(env, tool)) throw new Error(held);
+  // Arguments the agent didn't write — a scenario's steps, saved values —
+  // fill their ${SECRET}s: a use like any other.
+  const argSecrets = !(deps.fromAgent && depth === 0);
+  if (held && (usesSecrets(env, tool) || (argSecrets && /\$\{[A-Za-z_][A-Za-z0-9_]*\}/.test(JSON.stringify(args))))) throw new Error(held);
   const login = loginFor(tool, env);
   const auth = tool.auth ?? env.auth;
   const via = auth.type === 'via' ? auth : null;
@@ -168,7 +171,7 @@ export async function callTool(project: Project, tool: ToolDef, env: EnvDef, arg
   if (via) deps.runtime[viaKey(env.name)] = JSON.stringify(await borrowSignIn(via, env.name, deps));
   // An agent's own arguments: ${SECRET} isn't filled in them. Requests run
   // first, and sign-ins, still fill their saved values.
-  const go = () => send(buildRequest(tool, env, args, deps.vars, deps.runtime, { files: deps.files, argSecrets: !(deps.fromAgent && depth === 0) }), { limit: deps.limit ?? tool.responseLimit, timeoutMs: deps.timeoutMs, fetchImpl: deps.fetchImpl });
+  const go = () => send(buildRequest(tool, env, args, deps.vars, deps.runtime, { files: deps.files, argSecrets }), { limit: deps.limit ?? tool.responseLimit, timeoutMs: deps.timeoutMs, fetchImpl: deps.fetchImpl });
   const ranFirst = await runBefore(project, tool, env, deps, depth);
   let result = await go();
   // Refused with a token we did not just get: it expired. Sign in, retry once.

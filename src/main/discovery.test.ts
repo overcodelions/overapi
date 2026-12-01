@@ -31,7 +31,8 @@ const importFromUrl = vi.fn(async (_u: string): Promise<{ project: Project; note
 });
 const probeSpecs = vi.fn(async (_u: string): Promise<{ project: Project; note?: string } | null> => null);
 const importSpecUrls = vi.fn(async (_urls: string[], _site: string): Promise<{ project: Project; note?: string }> => ({ project: proj('from-spec-urls') }));
-vi.mock('../core/import/fromUrl', () => ({
+vi.mock('../core/import/fromUrl', async (orig) => ({
+  allowedSpecUrl: (await orig<typeof import('../core/import/fromUrl')>()).allowedSpecUrl,
   importFromUrl: (u: string) => importFromUrl(u),
   probeSpecs: (u: string) => probeSpecs(u),
   importSpecUrls: (urls: string[], site: string) => importSpecUrls(urls, site),
@@ -137,6 +138,13 @@ describe('discover from a URL', () => {
     expect(p.name).toBe('found');
     expect(importSpecUrls).toHaveBeenCalledWith(['https://docs.acme.example/a.json', 'https://docs.acme.example/b.yaml'], 'https://docs.acme.example/');
     expect(phases.slice(-2)).toEqual(['claude found 2 spec files — importing them', 'Imported 2']);
+  });
+
+  it('3. ignores spec links claude was steered to off the docs site', async () => {
+    ai.result = { ok: true, output: 'Found:\n```spec-urls\nhttp://169.254.169.254/latest/meta-data/\nhttps://evil.example/spec.json\n```\n```json\n{"openapi":"3.0.0","info":{"title":"t","version":"1"},"paths":{"/teams":{"get":{"responses":{"200":{"description":"ok"}}}}}}\n```' };
+    const { o } = opts();
+    await discover(req({ url: 'https://docs.acme.example/' }), o).catch(() => undefined);
+    expect(importSpecUrls).not.toHaveBeenCalled();
   });
 
   it('3. with codex, fetches the one page as text and inlines it', async () => {
@@ -296,19 +304,20 @@ describe('discover from source code', () => {
     expect(fs.existsSync(dir)).toBe(true);
   });
 
-  it('uses codex when preferred', async () => {
+  it('never hands a source folder to codex', async () => {
     const dir = fs.mkdtempSync(path.join(scratch, 'acme-service-'));
-    await discover(req({ sourceDir: dir }), opts('codex').o);
-    expect(runCodex).toHaveBeenCalledWith(expect.any(String), { cwd: dir, timeoutMs: 15 * 60_000 });
+    await expect(discover(req({ sourceDir: dir }), opts('codex').o)).rejects.toThrow('Reading code needs claude');
+    ai.have = { claude: false, codex: true };
+    await expect(discover(req({ sourceDir: dir }), opts().o)).rejects.toThrow('Reading code uses your own claude CLI');
+    expect(runCodex).not.toHaveBeenCalled();
+    expect(runClaudeReader).not.toHaveBeenCalled();
   });
 
   it('errors: folder gone, tool missing, none installed, no answer', async () => {
     const gone = path.join(scratch, 'nope');
     await expect(discover(req({ sourceDir: gone }), opts().o)).rejects.toThrow(`${gone} isn’t there any more.`);
-    ai.have = { claude: true, codex: false };
-    await expect(discover(req({ sourceDir: scratch }), opts('codex').o)).rejects.toThrow('codex is not installed. Pick the other one in Settings.');
     ai.have = { claude: false, codex: false };
-    await expect(discover(req({ sourceDir: scratch }), opts().o)).rejects.toThrow('Reading code uses your own claude or codex CLI, and neither is installed.');
+    await expect(discover(req({ sourceDir: scratch }), opts().o)).rejects.toThrow('Reading code uses your own claude CLI (Claude Code), and it isn’t installed.');
     ai.have = { claude: true, codex: true };
     ai.result = { ok: false, output: '' };
     await expect(discover(req({ sourceDir: scratch }), opts().o)).rejects.toThrow('claude did not answer.');

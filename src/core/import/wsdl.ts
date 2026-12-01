@@ -15,8 +15,28 @@ import { distinctNames, snake } from '../../shared/naming';
 
 const SOAP12 = 'http://schemas.xmlsoap.org/wsdl/soap12/';
 
+/// A WSDL starts with <definitions>, after an optional XML declaration and
+/// comments. Skipped with indexOf, not a regex: `(<!--…-->\s*)*` backtracks
+/// exponentially on a run of comments that ends in anything else.
 export function isWsdl(text: string): boolean {
-  return /^\s*(<\?xml[^>]*>\s*)?(<!--[\s\S]*?-->\s*)*<([\w-]+:)?definitions[\s>/]/.test(text);
+  let i = 0;
+  const skip = () => {
+    while (i < text.length && /\s/.test(text[i])) i++;
+  };
+  skip();
+  if (text.startsWith('<?xml', i)) {
+    const end = text.indexOf('>', i);
+    if (end === -1) return false;
+    i = end + 1;
+    skip();
+  }
+  while (text.startsWith('<!--', i)) {
+    const end = text.indexOf('-->', i + 4);
+    if (end === -1) return false;
+    i = end + 3;
+    skip();
+  }
+  return /^<([\w-]+:)?definitions[\s>/]/.test(text.slice(i, i + 200));
 }
 
 const local = (qname: string | undefined) => (qname ?? '').replace(/^[^:]*:/, '');

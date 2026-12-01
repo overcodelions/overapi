@@ -16,6 +16,7 @@ import { varPrefix, type Capture, type Project, type ToolDef } from './project';
 import { bodyJson, soapRequest } from './soap';
 import { applyLinks, findLinks, readablePath } from './chains';
 import type { RecordedCall } from './recording';
+import { isLiteralValue, secretVarName } from './secretNames';
 
 export interface GraphEdge {
   from: string;
@@ -224,6 +225,31 @@ export function applyGraph(
   return { project: p, secrets, summary, signIn };
 }
 
+
+/// A value carried under one of these names is a credential — the HAR
+/// importer's rule (core/import/har.ts), less `author`.
+export const SECRET_ARG = /pass|secret|token|key|auth(?!or)/i;
+
+/// Recorded arguments with every credential-named literal (deep in a JSON
+/// body too) swapped for `${PREFIX_NAME}`: the value stays out of the
+/// file, the name says what to set. Chained {{vars}} and ${refs} stay.
+export function withoutSecretArgs(args: Record<string, unknown>, prefix: string): { args: Record<string, unknown>; vars: string[] } {
+  const vars: string[] = [];
+  const walk = (v: unknown, key: string, depth: number): unknown => {
+    if (depth > 20) return v;
+    if (Array.isArray(v)) return v.map((x) => walk(x, key, depth + 1));
+    if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v as Record<string, unknown>).map(([k, x]) => [k, walk(x, k, depth + 1)]));
+    if (!key || !SECRET_ARG.test(key)) return v;
+    if (typeof v === 'number' || (typeof v === 'string' && isLiteralValue(v))) {
+      const name = secretVarName(prefix, key);
+      if (!vars.includes(name)) vars.push(name);
+      return `\${${name}}`;
+    }
+    return v;
+  };
+  const out = Object.fromEntries(Object.entries(args).map(([k, v]) => [k, walk(v, k === 'body' ? '' : k, 0)]));
+  return { args: out, vars };
+}
 
 /// The arguments a recorded call carried, for a request — so real traffic
 /// can become each request's saved example. Path values by position in the

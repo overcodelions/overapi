@@ -196,7 +196,7 @@ export interface IPCInvokeMap {
   /// Whether a project is approved as it is, and what it would do with your secrets.
   'trust:status': (path: string, project: Project) => { trusted: boolean; summary: import('./trust').TrustSummary };
   /// Approve a project as it is now.
-  'trust:allow': (path: string, project: Project) => void;
+  'trust:allow': (path: string) => boolean;
   /// A file on this Mac: a multipart upload, a client certificate.
   'dialog:pickFile': (title?: string) => string | null;
   /// OAuth authorization code: signs in in the browser (PKCE), keeps the
@@ -204,7 +204,7 @@ export interface IPCInvokeMap {
   'oauth:signIn': (path: string, project: Project, env: string) => { ok: true } | { ok: false; error: string };
   /// A provider's token and sign-in URLs, from its address (OpenID Connect discovery).
   /// Runs an environment's token command once, to see it works.
-  'auth:tryCommand': (path: string, project: Project, env: string) => { ok: true; preview: string } | { ok: false; error: string };
+  'auth:tryCommand': (path: string, project: Project, env: string) => { ok: true } | { ok: false; error: string };
   'oauth:discover': (issuer: string) => { ok: true; tokenUrl: string; authUrl?: string; scopes?: string[] } | { ok: false; error: string };
 
   'projects:list': () => ProjectRef[];
@@ -267,8 +267,8 @@ export interface IPCInvokeMap {
   'overgo:published': (path: string) => Published | null;
 
   'runtime:list': (path: string) => RuntimeVar[];
-  'auth:status': (path: string, env: string) => { signedIn: boolean; at?: string; tail?: string };
-  'auth:signIn': (path: string, project: Project, env: string) => { ok: true; tail: string } | { ok: false; error: string };
+  'auth:status': (path: string, env: string) => { signedIn: boolean; at?: string };
+  'auth:signIn': (path: string, project: Project, env: string) => { ok: true } | { ok: false; error: string };
   'runtime:set': (path: string, name: string, value: string | null) => RuntimeVar[];
 
   'mcp:connect': (req: McpConnectRequest) => McpConnectResult;

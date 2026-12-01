@@ -22,16 +22,40 @@ const ENV_NS = { '1.1': 'http://schemas.xmlsoap.org/soap/envelope/', '1.2': 'htt
 const WSSE_NS = 'http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd';
 const PASSWORD_TEXT = 'http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordText';
 
+/// An element or attribute name an argument may use: a plain XML name,
+/// with at most one prefix. Anything else would write markup of its own.
+const XML_NAME = /^(?:[A-Za-z_][\w.-]*:)?[A-Za-z_][\w.-]*$/;
+
+function xmlName(k: string): string {
+  if (!XML_NAME.test(k)) throw new Error(`"${k.slice(0, 60)}" can't be a SOAP element or attribute name. Use letters, digits, "_", "-" and ".", with at most one "prefix:".`);
+  return k;
+}
+
 /// Arguments as child elements: objects nest, arrays repeat the element,
-/// absent values are left out.
+/// absent values are left out. Inside an object, "@name" is an attribute
+/// and "#text" its text, as replies read.
 function elements(value: Record<string, unknown>, prefix: string): string {
   let out = '';
   for (const [k, v] of Object.entries(value)) {
     if (v === undefined || v === null || v === '') continue;
-    const tag = `${prefix}${k}`;
+    // A key with its own prefix keeps it.
+    const tag = xmlName(k).includes(':') ? k : `${prefix}${k}`;
     for (const item of Array.isArray(v) ? v : [v]) {
       if (item === undefined || item === null) continue;
-      out += typeof item === 'object' ? `<${tag}>${elements(item as Record<string, unknown>, prefix)}</${tag}>` : `<${tag}>${escapeXml(String(item))}</${tag}>`;
+      if (typeof item !== 'object') {
+        out += `<${tag}>${escapeXml(String(item))}</${tag}>`;
+        continue;
+      }
+      const o = item as Record<string, unknown>;
+      let attrs = '';
+      const rest: Record<string, unknown> = {};
+      for (const [ck, cv] of Object.entries(o)) {
+        if (ck.startsWith('@')) {
+          if (cv !== undefined && cv !== null) attrs += ` ${xmlName(ck.slice(1))}="${escapeXml(String(cv))}"`;
+        } else if (ck !== '#text') Object.defineProperty(rest, ck, { value: cv, enumerable: true });
+      }
+      const text = o['#text'] !== undefined && o['#text'] !== null ? escapeXml(String(o['#text'])) : '';
+      out += `<${tag}${attrs}>${text}${elements(rest, prefix)}</${tag}>`;
     }
   }
   return out;

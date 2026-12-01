@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { AskEvent } from './ask';
 
 // ---- a fake claude process ------------------------------------------------------
@@ -39,7 +41,7 @@ const close = vi.fn(async () => undefined);
 const createServer = vi.fn((_o: unknown) => ({ connect, close }));
 vi.mock('../core/server', () => ({ createServer: (o: unknown) => createServer(o) }));
 
-const { runAsk, startAskServer } = await import('./ask');
+const { runAsk, startAskServer, sameKey } = await import('./ask');
 
 function ask(over: Partial<Parameters<typeof runAsk>[0]> = {}) {
   const events: AskEvent[] = [];
@@ -57,8 +59,10 @@ describe('runAsk: arguments', () => {
     const { args, bin, opts } = ask();
     expect(bin).toBe('/usr/local/bin/claude');
     expect(args.slice(0, 4)).toEqual(['-p', '-', '--output-format=stream-json', '--verbose']);
-    const mcp = JSON.parse(args[args.indexOf('--mcp-config') + 1]);
+    const file = args[args.indexOf('--mcp-config') + 1];
+    const mcp = JSON.parse(fs.readFileSync(file, 'utf8'));
     expect(mcp).toEqual({ mcpServers: { api: { type: 'http', url: 'http://127.0.0.1:1234/mcp', headers: { Authorization: 'Bearer tok-1' } } } });
+    expect(args).toContain('--restricted');
     expect(args).toContain('--strict-mcp-config');
     expect(args).toContain('--tools=');
     expect(args).toContain('--allowedTools=mcp__api');
@@ -66,6 +70,26 @@ describe('runAsk: arguments', () => {
     expect(args).toContain('--no-session-persistence');
     expect(args).not.toContain('--model');
     expect(opts).toEqual({ env: process.env });
+  });
+
+  it('keeps the key off the command line: a 0600 file, removed when claude is done', async () => {
+    const { args, child, done } = ask();
+    expect(args.join(' ')).not.toContain('tok-1');
+    const file = args[args.indexOf('--mcp-config') + 1];
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    expect(fs.statSync(path.dirname(file)).mode & 0o777).toBe(0o700);
+    child.emit('close', 0);
+    await done;
+    expect(fs.existsSync(file)).toBe(false);
+    expect(fs.existsSync(path.dirname(file))).toBe(false);
+  });
+
+  it('removes the file when claude is not there either', async () => {
+    const { args, child, done } = ask();
+    const file = args[args.indexOf('--mcp-config') + 1];
+    child.emit('error', new Error('ENOENT'));
+    await done;
+    expect(fs.existsSync(file)).toBe(false);
   });
 
   it('passes a model when one is chosen', () => {
@@ -229,6 +253,14 @@ describe('startAskServer', () => {
     expect(await call('/mcp', { method: 'POST', body: '{}' })).toBe(401);
     expect(await call('/mcp', { method: 'POST', auth: 'Bearer wrong', body: '{}' })).toBe(401);
     expect(await call('/other', { auth: `Bearer ${srv.token}` })).toBe(401);
+  });
+
+  it('compares the key in constant time, whatever its length', () => {
+    expect(sameKey('Bearer abc', 'Bearer abc')).toBe(true);
+    expect(sameKey('Bearer abd', 'Bearer abc')).toBe(false);
+    expect(sameKey('Bearer ab', 'Bearer abc')).toBe(false);
+    expect(sameKey(undefined, 'Bearer abc')).toBe(false);
+    expect(sameKey('Bearer abcé', 'Bearer abcd')).toBe(false);
   });
 
   it('rejects a POST body that is not JSON', async () => {

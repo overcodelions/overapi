@@ -29,7 +29,7 @@ We aim to acknowledge within three working days.
 
 ## AI
 
-AI features run your own `claude` or `codex` CLI with your own login. Runs are limited to file-reading tools (plus one docs domain when you give a URL) — no shell, no MCP. Documentation prompts include tool names, paths, parameter and response *shapes*, and — only if you tick the box — a few example values, with anything that looks like a secret removed. Reading a service's source code reads that folder only.
+AI features run your own `claude` or `codex` CLI with your own login, with no MCP servers and none of your own settings or hooks. claude is limited to file-reading tools (plus one docs domain when you give a URL), with no shell. codex has no read-only mode without a shell, so it runs in its read-only sandbox in an empty temporary folder, with documents passed inline, and never gets a folder of yours. Documentation prompts include tool names, paths, parameter and response *shapes*, and — only if you tick the box — a few example values, with anything that looks like a secret removed. Reading a service's source code uses claude only, and reads that folder only.
 
 ## Network
 

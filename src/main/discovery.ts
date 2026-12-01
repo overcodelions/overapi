@@ -35,19 +35,21 @@ function finish(project: Project, req: DiscoverRequest): Project {
   return project;
 }
 
-/// Reads a service's source folder, read-only, and drafts its API.
+/// Reads a service's source folder, read-only, and drafts its API. claude
+/// only: it gets Read, Grep and Glob and nothing else, while codex's
+/// read-only sandbox is still a shell that can read the whole disk.
 async function fromSource(req: DiscoverRequest & { sourceDir: string }, opts: Opts): Promise<Project> {
+  if (opts.prefer === 'codex') throw new Error('Reading code needs claude — codex can’t be held to reading just that folder. Pick claude (or auto) in Settings.');
   const have = await detectTools();
-  const tool = opts.prefer === 'claude' || (opts.prefer === 'auto' && have.claude) ? 'claude' : 'codex';
-  if (!have[tool]) throw new Error(have.claude || have.codex ? `${tool} is not installed. Pick the other one in Settings.` : 'Reading code uses your own claude or codex CLI, and neither is installed. Install one and sign in, then try again.');
+  if (!have.claude) throw new Error('Reading code uses your own claude CLI (Claude Code), and it isn’t installed. Install it and sign in, then try again.');
   if (!fs.existsSync(req.sourceDir)) throw new Error(`${req.sourceDir} isn’t there any more.`);
   const prompt = sourcePrompt({ baseUrl: req.baseUrl, source: req.source, notes: req.notes });
-  opts.onPhase(`${tool} is reading the code in ${path.basename(req.sourceDir)} (read-only)`);
+  opts.onPhase(`claude is reading the code in ${path.basename(req.sourceDir)} (read-only)`);
   // A whole service is more to read than a few documents.
-  running = tool === 'claude' ? runClaudeReader(prompt, { cwd: req.sourceDir, onStep: opts.onStep, model: opts.model || undefined, timeoutMs: 15 * 60_000 }) : runCodex(prompt, { cwd: req.sourceDir, timeoutMs: 15 * 60_000 });
+  running = runClaudeReader(prompt, { cwd: req.sourceDir, onStep: opts.onStep, model: opts.model || undefined, timeoutMs: 15 * 60_000 });
   const result = await running.result;
   running = null;
-  if (!result.ok) throw new Error(result.error ?? `${tool} did not answer.`);
+  if (!result.ok) throw new Error(result.error ?? 'claude did not answer.');
   opts.onPhase('Building the API from the answer');
   return finish(projectFromReply(result.output, `source code in ${path.basename(req.sourceDir)}`), req);
 }
@@ -126,10 +128,13 @@ export async function discover(req: DiscoverRequest, opts: Opts): Promise<Projec
 
     // The model found spec files: import those, exactly, rather than trust
     // a spec it would have written from the pages.
-    const specUrls = specUrlsFromReply(result.output);
-    if (specUrls.length) {
+    // Only when it browsed a docs site, and only links on that site: what it
+    // read can tell it to "find" a spec anywhere.
+    const site = browse;
+    const specUrls = site ? specUrlsFromReply(result.output, site) : [];
+    if (site && specUrls.length) {
       opts.onPhase(`claude found ${specUrls.length} spec file${specUrls.length === 1 ? '' : 's'} — importing them`);
-      const found = await importSpecUrls(specUrls, browse ?? specUrls[0]);
+      const found = await importSpecUrls(specUrls, site);
       opts.onPhase(found.note ?? 'Imported');
       return finish(found.project, req);
     }

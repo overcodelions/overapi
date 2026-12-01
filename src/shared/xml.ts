@@ -117,13 +117,16 @@ export function xmlToJson(n: XmlNode): unknown {
   const attrs = Object.entries(n.attrs).filter(([k]) => k !== 'xmlns' && !k.startsWith('xmlns:') && !/^xsi:/.test(k));
   if (!n.children.length && !attrs.length) return n.attrs['xsi:nil'] === 'true' ? null : n.text.trim();
   const out: Record<string, unknown> = {};
-  for (const [k, v] of attrs) out[`@${k.includes(':') ? k.slice(k.indexOf(':') + 1) : k}`] = v;
+  // Own data properties only: an element named __proto__ or constructor is
+  // just a key, never the object's prototype or an inherited method.
+  const put = (k: string, v: unknown) => Object.defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true });
+  for (const [k, v] of attrs) put(`@${k.includes(':') ? k.slice(k.indexOf(':') + 1) : k}`, v);
   for (const c of n.children) {
     const v = xmlToJson(c);
-    if (c.local in out) {
+    if (Object.hasOwn(out, c.local)) {
       const prev = out[c.local];
-      out[c.local] = Array.isArray(prev) ? [...prev, v] : [prev, v];
-    } else out[c.local] = v;
+      put(c.local, Array.isArray(prev) ? [...prev, v] : [prev, v]);
+    } else put(c.local, v);
   }
   const text = n.text.trim();
   if (text && n.children.length === 0) out['#text'] = text;

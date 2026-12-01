@@ -227,7 +227,8 @@ export function createServer(opts: ServeOptions): Server {
   const peer = (api: string, at?: string): Peer | undefined => {
     if (opts.system) {
       const m = opts.system().members.find((x) => x.project.name === api);
-      if (m) return { project: m.project, vars: m.vars, runtime: runtimeFor(m.path) };
+      // Held back like any other: a member not yet approved lends no sign-in.
+      if (m) return { project: m.project, vars: m.vars, runtime: runtimeFor(m.path), blocked: opts.blocked?.(m.path, m.project) };
     }
     return opts.peer?.(api, at);
   };

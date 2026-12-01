@@ -26,7 +26,7 @@ export function DeleteApiSheet({ path, title }: { path: string; title: string })
               openSheet(null);
               if (openPath === path) close();
               await refreshProjects();
-              if (r.ok) say(`Deleted ${title}${r.removed.length ? ` and removed ${r.removed.join(', ')} from Claude Code` : ''}${trash ? ' — its folder is in the Trash' : ''}.`);
+              if (r.ok) say(`Deleted ${title}${r.removed.length ? ` and removed ${r.removed.join(', ')} from Claude Code` : ''}${trash ? ' — moved to the Trash' : ''}.`);
               else say(r.error, true);
             }}
           >

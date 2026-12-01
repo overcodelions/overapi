@@ -6,6 +6,9 @@
 // Electron-free, so the CLI could use it too.
 
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 export type AiTool = 'claude' | 'codex';
 export const AI_TOOLS: AiTool[] = ['claude', 'codex'];
@@ -128,10 +131,15 @@ export function runClaudeReader(prompt: string, opts: { cwd: string; onStep?: (t
   };
 }
 
-/// codex, with the documents inline in the prompt (it has no read-only
-/// file mode that is not also a shell, so it gets no folder at all).
-export function runCodex(prompt: string, opts: { timeoutMs?: number; cwd?: string } = {}): AiRun {
-  const child = spawn('codex', ['exec', '--skip-git-repo-check', '--sandbox', 'read-only', '-'], { env: process.env, cwd: opts.cwd });
+/// codex, with the documents inline in the prompt. Its read-only sandbox
+/// still runs shell commands that read anywhere, so it is never pointed at
+/// a folder of anyone's: it starts in an empty temp dir, without the
+/// person's config.toml (their MCP servers), rules or session history.
+export const CODEX_ARGS = ['exec', '--skip-git-repo-check', '--ignore-user-config', '--ignore-rules', '--ephemeral', '-c', 'mcp_servers={}', '--sandbox', 'read-only', '-'];
+
+export function runCodex(prompt: string, opts: { timeoutMs?: number } = {}): AiRun {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'overapi-codex-'));
+  const child = spawn('codex', CODEX_ARGS, { env: process.env, cwd });
   let stdout = '';
   let stderr = '';
   let settled = false;
@@ -146,6 +154,7 @@ export function runCodex(prompt: string, opts: { timeoutMs?: number; cwd?: strin
     if (settled) return;
     settled = true;
     clearTimeout(timer);
+    fs.rmSync(cwd, { recursive: true, force: true });
     resolveResult(r);
   }
   function kill() {

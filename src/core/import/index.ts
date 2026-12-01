@@ -21,11 +21,34 @@ export function parseDocument(text: string): unknown {
       throw new Error(`That looks like JSON but does not parse: ${(e as Error).message}`);
     }
   }
+  let doc: unknown;
   try {
-    return yaml.load(trimmed, { schema: yaml.JSON_SCHEMA });
+    doc = yaml.load(trimmed, { schema: yaml.JSON_SCHEMA });
   } catch (e) {
     throw new Error(`Not JSON, and not YAML either: ${(e as Error).message.split('\n')[0]}`);
   }
+  // YAML aliases share one node many times; nested, a few lines expand to
+  // billions for anything that walks the tree (a "billion laughs").
+  if (expandedSize(doc, MAX_YAML_NODES) > MAX_YAML_NODES) throw new Error('That YAML expands to too many values through its aliases (&anchor / *alias) to import.');
+  return doc;
+}
+
+const MAX_YAML_NODES = 2_000_000;
+
+/// Values in the tree as a walk sees them, aliases counted each time;
+/// stops counting past `limit`.
+function expandedSize(root: unknown, limit: number): number {
+  let n = 1;
+  const stack: unknown[] = [root];
+  while (stack.length) {
+    const v = stack.pop();
+    if (!v || typeof v !== 'object') continue;
+    for (const c of Object.values(v as object)) {
+      if (++n > limit) return n;
+      stack.push(c);
+    }
+  }
+  return n;
 }
 
 export function importText(text: string, ref?: string): Project {

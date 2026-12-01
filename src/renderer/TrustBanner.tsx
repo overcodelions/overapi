@@ -60,7 +60,8 @@ export function TrustBanner(): JSX.Element | null {
 
   const { envs, warnings } = status.summary;
   const allow = async () => {
-    await window.overapi.invoke('trust:allow', path, project);
+    // main asks once more, in its own dialog, about the project as saved.
+    if (!(await window.overapi.invoke('trust:allow', path))) return;
     setStatus({ ...status, trusted: true });
     say(`${project.title} can use its secrets now.`);
   };

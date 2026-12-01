@@ -538,7 +538,7 @@ function CommandFields({ env, a, setAuth }: { env: EnvDef; a: Extract<AuthSpec, 
     setTrying(true);
     const r = await window.overapi.invoke('auth:tryCommand', path!, project!, env.name);
     setTrying(false);
-    setTried(r.ok ? { ok: true, text: `Got a token: ${r.preview}` } : { ok: false, text: r.error });
+    setTried(r.ok ? { ok: true, text: 'Got a token.' } : { ok: false, text: r.error });
     if (r.ok) say(`${env.name} signs in with the command’s token.`);
   };
   return (
@@ -574,7 +574,7 @@ function CommandFields({ env, a, setAuth }: { env: EnvDef; a: Extract<AuthSpec, 
         <button type="button" className="btn" disabled={trying || !secrets[a.commandVar]} onClick={() => void tryIt()}>
           {trying ? 'Running…' : 'Try it'}
         </button>
-        <span className={`text-[12px] ${tried ? (tried.ok ? 'text-good' : 'text-warn') : 'text-ink-faint'}`}>{tried?.text ?? (secrets[a.commandVar] ? 'Runs it once and shows the start of the token.' : 'Save the command first.')}</span>
+        <span className={`text-[12px] ${tried ? (tried.ok ? 'text-good' : 'text-warn') : 'text-ink-faint'}`}>{tried?.text ?? (secrets[a.commandVar] ? 'Runs it once to check it prints a token.' : 'Save the command first.')}</span>
       </div>
     </div>
   );
@@ -963,7 +963,7 @@ function LoginFields({ env, a, setAuth }: { env: EnvDef; a: Extract<AuthSpec, { 
         <span className="flex-1 text-ink-muted">
           {status?.signedIn ? (
             <>
-              <b className="text-ink">Signed in</b> {status.at ? new Date(status.at).toLocaleTimeString() : ''} · token ends ••••{status.tail}
+              <b className="text-ink">Signed in</b> {status.at ? new Date(status.at).toLocaleTimeString() : ''}
             </>
           ) : (
             'Not signed in yet — it happens on the first request that needs it.'
@@ -974,7 +974,7 @@ function LoginFields({ env, a, setAuth }: { env: EnvDef; a: Extract<AuthSpec, { 
           disabled={!login}
           onClick={async () => {
             const r = await window.overapi.invoke('auth:signIn', path!, p, env.name);
-            if (r.ok) say(`Signed in — token ends ••••${r.tail}.`);
+            if (r.ok) say('Signed in.');
             else say(r.error, true);
             refresh();
           }}
