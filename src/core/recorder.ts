@@ -52,6 +52,13 @@ export async function startRecorder(opts: { target: string; port?: number; onCal
       res.writeHead(421, { 'content-type': 'text/plain; charset=utf-8' }).end('overapi’s recorder only answers requests to localhost.');
       return;
     }
+    // Nor a website the person happens to have open: it may send to
+    // localhost, and this would forward it with whatever it is recording.
+    // An app served from this Mac (localhost:3000) still gets through.
+    if (!fromThisMac(req.headers)) {
+      res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' }).end('overapi’s recorder doesn’t answer web pages from other sites.');
+      return;
+    }
     const started = Date.now();
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
@@ -119,6 +126,16 @@ export async function startRecorder(opts: { target: string; port?: number; onCal
     target: base,
     stop: () => new Promise((r) => server.close(() => r())),
   };
+}
+
+const LOOPBACK_ORIGIN = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
+
+/// A request a page on another site could not have made: no Origin, or a
+/// loopback one — and not one the browser marks cross-site.
+export function fromThisMac(headers: http.IncomingHttpHeaders): boolean {
+  const origin = headers.origin;
+  if (origin !== undefined) return LOOPBACK_ORIGIN.test(String(origin));
+  return String(headers['sec-fetch-site'] ?? '').toLowerCase() !== 'cross-site';
 }
 
 /// Recorded calls as a HAR document, for the HAR importer: the real API's

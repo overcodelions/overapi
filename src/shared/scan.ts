@@ -115,7 +115,7 @@ export function scanProject(project: Project, prefix = 'API'): ScanResult {
       title: `${label} holds ${kind}`,
       detail: `${key} is written into the project file as a real value. Anyone with the file — a commit, a teammate, the team's server — gets it.`,
       fix: `Move it to the keychain and reference it as \${${varName(prefix, key)}}.`,
-      // A variable is a plain {{value}}: it can't hold a secret reference — fix it by hand.
+      // A variable is a plain {{value}}: a ${SECRET} in it is never filled (http.ts fills in one pass) — fix it by hand.
       secretize: where === 'env-var' ? undefined : { where, key, name: varName(prefix, key) },
       ...extra,
     });

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import type { WebContents } from 'electron';
-import { DEFAULT_EXPLORE, explore, pageKind, type ExploreOptions, type ExploreStatus } from './explorer';
+import { DEFAULT_EXPLORE, explore, pageKind, safeLink, type ExploreOptions, type ExploreStatus } from './explorer';
 
 describe('pageKind', () => {
   it.each([
@@ -335,5 +335,44 @@ describe('PAGE_SCRIPT UNSAFE words', () => {
   it('is valid JavaScript', () => {
     // eslint-disable-next-line no-new-func
     expect(() => new Function(`return ${script}`)).not.toThrow();
+  });
+});
+
+// ---- links judged by their address, not just their words ---------------------------
+
+describe('safeLink', () => {
+  it.each([
+    [`${O}/logout`, ''],
+    [`${O}/account/sign-out`, 'Me'],
+    [`${O}/items/42/delete?confirm=1`, 'Item 42'],
+    [`${O}/items/42/deleteItem`, ''],
+    [`${O}/unsubscribe?list=7&u=abc`, ''],
+    [`${O}/newsletter?action=unsubscribe`, 'Newsletter'],
+    [`${O}/cart/add?sku=1`, 'Lamp'],
+    [`${O}/%6Cogout`, ''],
+    [`${O}/clubs?page=2`, ''],
+    [`${O}/clubs`, 'Delete club'],
+    ['not a url', 'Clubs'],
+  ])('does not follow %s (label "%s")', (href, text) => {
+    expect(safeLink(href, text)).toBe(false);
+  });
+
+  it.each([
+    [`${O}/clubs`, ''],
+    [`${O}/clubs/1/acme-rovers`, ''],
+    [`${O}/orders`, ''],
+    [`${O}/news`, 'News'],
+    [`${O}/events`, 'Events'],
+    [`${O}/fixtures?season=2024`, 'Fixtures'],
+  ])('follows %s (label "%s")', (href, text) => {
+    expect(safeLink(href, text)).toBe(true);
+  });
+
+  it('explore skips icon-only links that act', async () => {
+    vi.useFakeTimers();
+    const f = fakePage(`${O}/`, { [`${O}/`]: [`${O}/logout`, `${O}/items/42/delete?confirm=1`, `${O}/unsubscribe?u=1`, `${O}/clubs`] });
+    await run(f);
+    vi.useRealTimers();
+    expect(f.loads).toEqual([`${O}/clubs`]);
   });
 });

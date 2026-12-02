@@ -48,6 +48,10 @@ function tomlString(s: string): string {
   return JSON.stringify(s);
 }
 
+/// Bare when it can only be a key; quoted otherwise, so a name can never
+/// close the table and write its own lines.
+const tomlKey = (k: string) => (/^[A-Za-z0-9_-]+$/.test(k) ? k : tomlString(k));
+
 export function snippets(project: Project, env: EnvDef, projectPath: string, cmd: ServeCommand): Snippet[] {
   const name = serverName(project, env);
   const args = serveArgs(cmd, projectPath, env);
@@ -69,7 +73,7 @@ export function snippets(project: Project, env: EnvDef, projectPath: string, cmd
     `args = [${args.map(tomlString).join(', ')}]`,
   ];
   if (Object.keys(vars).length) {
-    codexLines.push(`env = { ${Object.entries(vars).map(([k, v]) => `${k} = ${tomlString(v)}`).join(', ')} }`);
+    codexLines.push(`env = { ${Object.entries(vars).map(([k, v]) => `${tomlKey(k)} = ${tomlString(v)}`).join(', ')} }`);
   }
 
   const json = JSON.stringify(

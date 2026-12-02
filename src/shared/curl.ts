@@ -213,7 +213,7 @@ export function toolFromCurl(c: ParsedCurl, opts: { base?: string; varPrefix: st
       name: nameFromRoute(c.method, path),
       description: '',
       enabled: true,
-      safety: safetyFor(c.method, path),
+      safety: safetyFor(c.method, path, { mode: bodyMode }),
       method: c.method,
       path,
       params,

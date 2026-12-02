@@ -11,11 +11,83 @@ import { emptyProject, varPrefix, type AuthSpec } from '../../shared/project';
 import { uniqueNames, distinctNames } from '../../shared/naming';
 import { importText } from './index';
 import { importGraphql, INTROSPECTION_QUERY, isGraphqlIntrospection } from './graphql';
+import { isPrivateHost } from '../../shared/network';
 
 const SPEC_FILE = /\.(ya?ml|json)(\?|#|$)/i;
 const SPEC_HINT = /openapi|swagger|api-docs|spec/i;
 /// More than this and it is probably not a spec index but a site.
 const MAX_SPECS = 40;
+/// The largest answer read from any URL. Big specs are a few MB.
+export const MAX_BODY = 20 * 1024 * 1024;
+
+/// A response's text, refused past `max` bytes rather than held in memory.
+export async function readCapped(res: Response, max = MAX_BODY): Promise<string> {
+  const declared = Number(res.headers.get('content-length') ?? 0);
+  if (declared > max) throw new Error(`${res.url || 'That URL'} answered more than ${Math.round(max / 1048576)} MB.`);
+  if (!res.body) return res.text();
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) {
+      await reader.cancel().catch(() => undefined);
+      throw new Error(`${res.url || 'That URL'} answered more than ${Math.round(max / 1048576)} MB.`);
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(size);
+  let at = 0;
+  for (const c of chunks) {
+    all.set(c, at);
+    at += c.byteLength;
+  }
+  return new TextDecoder().decode(all);
+}
+
+const METADATA_HOSTS = new Set(['metadata', 'metadata.google.internal', 'metadata.goog', 'instance-data', 'instance-data.ec2.internal', '100.100.100.200', '168.63.129.16', 'fd00:ec2::254']);
+
+/// IPv4 as written in an IPv4-mapped IPv6 address: ::ffff:a9fe:a9fe -> 169.254.169.254.
+function mappedV4(host: string): string {
+  const m = /^::ffff:(?:([0-9a-f]{1,4}):([0-9a-f]{1,4})|(\d+\.\d+\.\d+\.\d+))$/i.exec(host);
+  if (!m) return host;
+  if (m[3]) return m[3];
+  const [a, b] = [parseInt(m[1], 16), parseInt(m[2], 16)];
+  return `${a >> 8}.${a & 255}.${b >> 8}.${b & 255}`;
+}
+
+/// The site a host belongs to: its last two labels, three under a
+/// two-letter country's second level (acme.co.uk). An IP is its own site.
+export function siteOf(host: string): string {
+  const h = host.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (/^[\d.]+$/.test(h) || h.includes(':')) return h;
+  const labels = h.split('.');
+  const n = labels.length >= 3 && labels[labels.length - 1].length === 2 && /^(co|com|net|org|gov|ac|edu|ne|or|go)$/.test(labels[labels.length - 2]) ? 3 : 2;
+  return labels.slice(-n).join('.');
+}
+
+/// Whether a spec URL that came from a page or a model — not from the
+/// person — may be fetched, given the site it was found on. Same site only;
+/// never cloud metadata or link-local; this machine or a private network
+/// only when the site itself is there. A docs page (or a model reading
+/// one) can't send overapi to 169.254.169.254.
+export function allowedSpecUrl(url: string, siteUrl: string): boolean {
+  let u: URL;
+  let site: URL;
+  try {
+    u = new URL(url);
+    site = new URL(siteUrl);
+  } catch {
+    return false;
+  }
+  if (!/^https?:$/.test(u.protocol) || u.username || u.password) return false;
+  const host = mappedV4(u.hostname.toLowerCase().replace(/^\[|\]$/g, ''));
+  if (METADATA_HOSTS.has(host) || /^169\.254\./.test(host) || /^fe[89ab][0-9a-f]:/.test(host)) return false;
+  if (isPrivateHost(`http://${host.includes(':') ? `[${host}]` : host}/`) && !isPrivateHost(site.origin)) return false;
+  return siteOf(host) === siteOf(site.hostname);
+}
 
 /// Links on an HTML page that look like spec files, made absolute.
 export function specLinks(html: string, pageUrl: string): string[] {
@@ -27,7 +99,7 @@ export function specLinks(html: string, pageUrl: string): string[] {
     if (!pageHints && !SPEC_HINT.test(href)) continue;
     try {
       const abs = new URL(href, pageUrl);
-      if (/^https?:$/.test(abs.protocol)) out.add(abs.toString());
+      if (allowedSpecUrl(abs.toString(), pageUrl)) out.add(abs.toString());
     } catch {
       // Not a URL.
     }
@@ -106,9 +178,25 @@ export async function probeSpecs(url: string, fetchImpl: typeof fetch = fetch): 
 /// Spec URLs found by someone (a model browsing the docs) imported and,
 /// when several, merged.
 export async function importSpecUrls(urls: string[], siteUrl: string, fetchImpl: typeof fetch = fetch): Promise<UrlImport> {
+  // A model reading docs can be steered by what it reads: only spec files on
+  // the docs site itself are fetched.
+  const allowed = urls.filter((u) => allowedSpecUrl(u, siteUrl));
+  if (!allowed.length) throw new Error(`None of the ${urls.length} spec link${urls.length === 1 ? '' : 's'} found ${urls.length === 1 ? 'is' : 'are'} on ${hostOf(siteUrl)}, so none was fetched.`);
+  // A redirect is held to the same rule as the link it came from.
+  const onSite: typeof fetch = async (input, init) => {
+    let url = String(input);
+    for (let hop = 0; ; hop++) {
+      const res = await fetchImpl(url, { ...init, redirect: 'manual' });
+      const loc = res.status >= 300 && res.status < 400 ? res.headers.get('location') : null;
+      if (!loc) return res;
+      const next = new URL(loc, url).toString();
+      if (hop >= 5 || !allowedSpecUrl(next, siteUrl)) throw new Error(`${url} redirects to ${next}, which isn’t on ${hostOf(siteUrl)}.`);
+      url = next;
+    }
+  };
   const results = await Promise.all(
-    urls.slice(0, MAX_SPECS).map((u) =>
-      importFromUrl(u, fetchImpl).then(
+    allowed.slice(0, MAX_SPECS).map((u) =>
+      importFromUrl(u, onSite).then(
         (r) => ({ ok: true as const, project: r.project, ref: u }),
         (e: Error) => ({ ok: false as const, ref: u, error: e.message }),
       ),
@@ -127,6 +215,14 @@ function withTimeout(f: typeof fetch, ms: number): typeof fetch {
     const t = setTimeout(() => c.abort(), ms);
     return f(input, { ...init, signal: c.signal }).finally(() => clearTimeout(t));
   }) as typeof fetch;
+}
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return url;
+  }
 }
 
 function stem(ref: string): string {
@@ -148,7 +244,7 @@ export async function importFromUrl(url: string, fetchImpl: typeof fetch = fetch
   const get = async (u: string) => {
     const res = await fetchImpl(u, { headers: { accept: 'application/json, application/yaml, text/yaml, text/html;q=0.8, */*;q=0.5' } });
     if (!res.ok) throw new Error(`${u} answered ${res.status} ${res.statusText}.`);
-    return res.text();
+    return readCapped(res);
   };
   // A GraphQL endpoint answers its own schema when asked.
   const graphql = async (): Promise<UrlImport | null> => {
@@ -156,7 +252,7 @@ export async function importFromUrl(url: string, fetchImpl: typeof fetch = fetch
     try {
       const res = await fetchImpl(url, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ query: INTROSPECTION_QUERY }) });
       if (!res.ok) return null;
-      const doc = await res.json();
+      const doc = JSON.parse(await readCapped(res));
       return isGraphqlIntrospection(doc) ? { project: importGraphql(doc, url, url) } : null;
     } catch {
       return null;

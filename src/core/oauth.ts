@@ -66,6 +66,7 @@ export async function requestToken(a: OAuth2, form: Record<string, string>, deps
   const id = deps.vars(a.clientIdVar) ?? '';
   const secret = a.clientSecretVar ? (deps.vars(a.clientSecretVar) ?? '') : '';
   if (!id) throw new Error(`OAuth: the client id (${a.clientIdVar}) isn't set. Add it under Environments → Sign-in.`);
+  if (!isTokenUrlSafe(a.tokenUrl)) throw new Error(`OAuth: the token URL must be https (or on this machine) — the client secret goes there. ${origin(a.tokenUrl)} isn't.`);
   const attempt = async (basic: boolean) => {
     const body = new URLSearchParams(form);
     const headers: Record<string, string> = { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' };
@@ -79,7 +80,8 @@ export async function requestToken(a: OAuth2, form: Record<string, string>, deps
     const timer = setTimeout(() => controller.abort(), deps.timeoutMs ?? 30_000);
     let res: Response;
     try {
-      res = await (deps.fetchImpl ?? fetch)(a.tokenUrl, { method: 'POST', headers, body: body.toString(), signal: controller.signal });
+      // Never followed: the client's secret was meant for this address only.
+      res = await (deps.fetchImpl ?? fetch)(a.tokenUrl, { method: 'POST', headers, body: body.toString(), signal: controller.signal, redirect: 'manual' });
     } catch (e) {
       throw new Error(`OAuth: could not reach ${origin(a.tokenUrl)}: ${(e as Error).message}.`);
     } finally {
@@ -122,7 +124,7 @@ export async function discover(issuer: string, fetchImpl: typeof fetch = fetch):
       const res = await fetchImpl(u, { headers: { accept: 'application/json' } });
       if (!res.ok) continue;
       const d = (await res.json()) as Record<string, unknown>;
-      if (typeof d.token_endpoint !== 'string') continue;
+      if (typeof d.token_endpoint !== 'string' || !isTokenUrlSafe(d.token_endpoint)) continue;
       return {
         tokenUrl: d.token_endpoint,
         authUrl: typeof d.authorization_endpoint === 'string' ? d.authorization_endpoint : undefined,
@@ -170,6 +172,18 @@ export async function oauthToken(a: OAuth2, env: EnvDef, deps: TokenDeps, force 
   return t.access_token;
 }
 
+/// Where a client secret may be sent: https, or http on this machine.
+export function isTokenUrlSafe(url: string): boolean {
+  try {
+    const u = new URL(url);
+    return u.protocol === 'https:' || (u.protocol === 'http:' && /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/i.test(u.hostname));
+  } catch {
+    return false;
+  }
+}
+
+const RESERVED = new Set(['response_type', 'client_id', 'redirect_uri', 'code_challenge', 'code_challenge_method', 'state']);
+
 /// A PKCE pair: the verifier stays here, the challenge goes to the browser.
 export function pkce(): { verifier: string; challenge: string } {
   const verifier = crypto.randomBytes(32).toString('base64url');
@@ -202,7 +216,8 @@ export function authorizeUrl(a: OAuth2, clientId: string, challenge: string, sta
   u.searchParams.set('state', state);
   if (a.scope) u.searchParams.set('scope', a.scope);
   if (a.audience) u.searchParams.set('audience', a.audience);
-  for (const [k, v] of Object.entries(a.authParams ?? {})) u.searchParams.set(k, v);
+  // Extras add to the request; they never replace what makes it safe.
+  for (const [k, v] of Object.entries(a.authParams ?? {})) if (!RESERVED.has(k.toLowerCase())) u.searchParams.set(k, v);
   return u.toString();
 }
 

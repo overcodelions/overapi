@@ -227,13 +227,23 @@ export async function startBrowserRecorder(opts: {
       }
     }
   };
+  /// The read-only verdict on one request, reported when it is stopped.
+  const vet = (details: Electron.OnBeforeRequestListenerDetails): boolean => {
+    if (!guarding) return true;
+    const body = details.uploadData?.map((d) => (d.bytes ? Buffer.from(d.bytes).toString('utf8') : '')).join('');
+    const verdict = guardRequest(details.method, details.url, body, guarding.safeSearch);
+    if (!verdict.send) guarding.onBlocked(details.method, details.url, verdict.why);
+    return verdict.send;
+  };
   // One request hook for the window's whole life: the breaker always (any
   // page that goes into a request loop is stopped), the read-only guard
-  // while exploring.
+  // while exploring — on everything in the session: a popup, a service
+  // worker or a frame is held to reads as much as the page is.
   if (record) {
     wc.session.webRequest.onBeforeRequest((details, callback) => {
       try {
-        if (stopped || details.webContentsId !== wc.id) return callback({});
+        if (stopped) return callback({});
+        if (details.webContentsId !== wc.id) return callback(vet(details) ? {} : { cancel: true });
         if (flooded) return callback({ cancel: true });
         const now = Date.now();
         const sec = Math.floor(now / 1000);
@@ -252,11 +262,7 @@ export async function startBrowserRecorder(opts: {
           trip(`it reached ${TOTAL} requests in one exploring session`);
           return callback({ cancel: true });
         }
-        if (!guarding) return callback({});
-        const body = details.uploadData?.map((d) => (d.bytes ? Buffer.from(d.bytes).toString('utf8') : '')).join('');
-        const verdict = guardRequest(details.method, details.url, body, guarding.safeSearch);
-        if (verdict.send) return callback({});
-        guarding.onBlocked(details.method, details.url, verdict.why);
+        if (vet(details)) return callback({});
         const key = `${details.method} ${details.url.split('?')[0]}`;
         const times = (blockedRecent.get(key) ?? []).filter((t) => now - t < 10_000);
         times.push(now);
@@ -264,7 +270,8 @@ export async function startBrowserRecorder(opts: {
         if (times.length > SAME_BLOCKED) trip(`the page kept retrying ${key} after it was blocked — a loop`);
         callback({ cancel: true });
       } catch {
-        callback({});
+        // While guarding, a request that couldn't be checked doesn't go.
+        callback(guarding ? { cancel: true } : {});
       }
     });
   }

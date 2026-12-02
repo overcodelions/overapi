@@ -2,12 +2,15 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vites
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'overapi-chrome-'));
 vi.mock('electron', () => ({ app: { getPath: () => root }, BaseWindow: class {}, WebContentsView: class {}, session: {} }));
-vi.mock('node:child_process', () => ({ spawn: vi.fn() }));
+const spawn = vi.fn();
+vi.mock('node:child_process', () => ({ spawn: (...a: unknown[]) => spawn(...a) }));
 
-const { findChrome, chromeCookies } = await import('./chromeRecorder');
+const { findChrome, chromeCookies, startChromeRecorder } = await import('./chromeRecorder');
 
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
 
@@ -37,41 +40,67 @@ describe('findChrome', () => {
   });
 });
 
-// ---- chromeCookies over a fake DevTools socket ------------------------------------------
+// ---- Chrome over a fake DevTools pipe ------------------------------------------------
 
 type Cookie = { name: string; value: string; domain: string; path: string };
 let cookies: Cookie[] = [];
-let sockets: FakeSocket[] = [];
 let answerError: string | null = null;
 
-class FakeSocket {
-  onopen: (() => void) | null = null;
-  onerror: (() => void) | null = null;
-  onmessage: ((ev: { data: string }) => void) | null = null;
-  onclose: (() => void) | null = null;
-  sent: { id: number; method: string }[] = [];
-  closed = false;
-  constructor(public url: string) {
-    sockets.push(this);
-    queueMicrotask(() => (url.includes('refuse') ? this.onerror?.() : this.onopen?.()));
+/// A browser on --remote-debugging-pipe: reads NUL-ended commands on fd 3,
+/// answers on fd 4.
+class FakeChrome extends EventEmitter {
+  sent: { id: number; method: string; params?: Record<string, unknown> }[] = [];
+  toChrome = new PassThrough();
+  fromChrome = new PassThrough();
+  stdio: unknown[] = [null, null, null, this.toChrome, this.fromChrome];
+  killed = false;
+  constructor(public args: string[], public silent = false) {
+    super();
+    let buf = '';
+    this.toChrome.setEncoding('utf8');
+    this.toChrome.on('data', (chunk: string) => {
+      buf += chunk;
+      let i: number;
+      while ((i = buf.indexOf('\0')) >= 0) {
+        const m = JSON.parse(buf.slice(0, i));
+        buf = buf.slice(i + 1);
+        this.sent.push(m);
+        if (!this.silent) this.answer(m);
+      }
+    });
   }
-  send(s: string) {
-    const m = JSON.parse(s) as { id: number; method: string };
-    this.sent.push(m);
-    queueMicrotask(() => this.onmessage?.({ data: JSON.stringify(answerError ? { id: m.id, error: { message: answerError } } : { id: m.id, result: { cookies } }) }));
+  answer(m: { id: number; method: string }) {
+    const result: Record<string, unknown> =
+      m.method === 'Target.getTargets'
+        ? { targetInfos: [{ targetId: 't1', type: 'page', url: 'about:blank', attached: false }] }
+        : m.method === 'Target.attachToTarget'
+          ? { sessionId: 's1' }
+          : m.method === 'Storage.getCookies'
+            ? { cookies }
+            : {};
+    const reply = answerError && m.method === 'Storage.getCookies' ? { id: m.id, error: { message: answerError } } : { id: m.id, result };
+    // Split across writes, as a pipe may.
+    const text = `${JSON.stringify(reply)}\0`;
+    this.fromChrome.write(text.slice(0, 5));
+    this.fromChrome.write(text.slice(5));
   }
-  close() {
-    this.closed = true;
-    this.onclose?.();
+  quit() {
+    this.fromChrome.end();
+    this.fromChrome.destroy();
+    this.emit('exit', 0);
+  }
+  kill() {
+    this.killed = true;
+    this.quit();
   }
 }
 
-const portFile = path.join(root, 'chrome-profile', 'DevToolsActivePort');
+const BIN = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+let chromes: FakeChrome[] = [];
 
-describe('chromeCookies', () => {
-  let fetchMock: ReturnType<typeof vi.fn>;
+describe('Chrome over the DevTools pipe', () => {
   beforeEach(() => {
-    sockets = [];
+    chromes = [];
     answerError = null;
     cookies = [
       { name: 'host', value: '1', domain: 'app.acme.example', path: '/' },
@@ -82,68 +111,86 @@ describe('chromeCookies', () => {
       { name: 'nopath', value: '6', domain: 'app.acme.example', path: '' },
       { name: 'evil', value: '7', domain: '.evilacme.example', path: '/' },
     ];
-    fs.mkdirSync(path.dirname(portFile), { recursive: true });
-    fs.writeFileSync(portFile, '9222\n/devtools/browser/abc\n');
-    fetchMock = vi.fn(async () => new Response(JSON.stringify({ webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/browser/abc' })));
-    vi.stubGlobal('fetch', fetchMock);
-    vi.stubGlobal('WebSocket', FakeSocket);
+    const real = fs.existsSync;
+    vi.spyOn(fs, 'existsSync').mockImplementation((p) => String(p) === BIN || real(p));
+    spawn.mockReset();
+    spawn.mockImplementation((_bin: string, args: string[]) => {
+      const c = new FakeChrome(args);
+      chromes.push(c);
+      return c;
+    });
   });
   afterEach(() => {
-    vi.unstubAllGlobals();
-    fs.rmSync(portFile, { force: true });
+    for (const c of chromes) c.quit();
+    vi.restoreAllMocks();
   });
 
-  it('asks the running Chrome for its cookies and keeps those for the URL’s host and path', async () => {
+  const start = async () => {
+    const closed = vi.fn();
+    const rec = await startChromeRecorder({ site: 'https://app.acme.example', onCall: () => undefined, onClosed: closed });
+    return { rec, closed, chrome: chromes.at(-1)! };
+  };
+
+  it('launches on a pipe, never a debugging port, with a profile only this user can open', async () => {
+    const { chrome } = await start();
+    const [bin, args, opts] = spawn.mock.calls[0];
+    expect(bin).toBe(BIN);
+    expect(args).toContain('--remote-debugging-pipe');
+    expect(args.join(' ')).not.toContain('--remote-debugging-port');
+    expect(opts.stdio).toEqual(['ignore', 'ignore', 'ignore', 'pipe', 'pipe']);
+    const dir = path.join(root, 'chrome-profile');
+    expect(args).toContain(`--user-data-dir=${dir}`);
+    expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
+    expect(chrome.sent[0].method).toBe('Browser.getVersion');
+    expect(chrome.sent.map((m) => m.method)).toContain('Page.navigate');
+  });
+
+  it('reads cookies from the Chrome it started, after recording stops, and keeps those for the URL’s host and path', async () => {
+    const { rec, closed } = await start();
+    rec.stop();
+    expect(closed).toHaveBeenCalled();
     const list = await chromeCookies('https://app.acme.example/api/teams');
-    expect(fetchMock).toHaveBeenCalledWith('http://127.0.0.1:9222/json/version', expect.objectContaining({ signal: expect.anything() }));
-    expect(sockets[0].url).toBe('ws://127.0.0.1:9222/devtools/browser/abc');
-    expect(sockets[0].sent[0]).toMatchObject({ method: 'Storage.getCookies' });
     expect(list).toEqual([
       { name: 'host', value: '1' },
       { name: 'dot', value: '2' },
       { name: 'api', value: '3' },
       { name: 'nopath', value: '6' },
     ]);
-    expect(sockets[0].closed).toBe(true);
+    expect((await chromeCookies('https://acme.example/teams')).map((c) => c.name)).toEqual(['dot']);
+    // RFC 6265 §5.1.4: /api covers /api/…, not /apix.
+    expect((await chromeCookies('https://app.acme.example/apix')).map((c) => c.name)).not.toContain('api');
+    // One browser, reused by the next recording.
+    await start();
+    expect(spawn).toHaveBeenCalledTimes(1);
   });
 
-  it('a domain cookie matches the bare domain too, and a path cookie only under its path', async () => {
-    const list = await chromeCookies('https://acme.example/teams');
-    expect(list.map((c) => c.name)).toEqual(['dot']);
-  });
-
-  // BUG: path matching is a plain prefix test, so a cookie for /api is
-  // also sent for /apix (RFC 6265 §5.1.4: the next character after the
-  // cookie path must be "/" unless the path already ends in one).
-  it('does not match a cookie path that is only a string prefix', async () => {
-    const list = await chromeCookies('https://app.acme.example/apix');
-    expect(list.map((c) => c.name)).not.toContain('api');
-  });
-
-  it('says Chrome is not running when there is no port file', async () => {
-    fs.rmSync(portFile);
-    await expect(chromeCookies('https://app.acme.example/')).rejects.toThrow('Chrome isn’t running on overapi’s profile.');
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it('says Chrome is not running when the port file is junk or nothing answers', async () => {
-    fs.writeFileSync(portFile, 'abc\n');
-    await expect(chromeCookies('https://app.acme.example/')).rejects.toThrow('isn’t running');
-    fs.writeFileSync(portFile, '9222\n');
-    fetchMock.mockRejectedValueOnce(new Error('ECONNREFUSED'));
-    await expect(chromeCookies('https://app.acme.example/')).rejects.toThrow('isn’t running');
-    fetchMock.mockResolvedValueOnce(new Response('{}'));
-    await expect(chromeCookies('https://app.acme.example/')).rejects.toThrow('isn’t running');
-  });
-
-  it('reports a socket that will not connect', async () => {
-    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ webSocketDebuggerUrl: 'ws://127.0.0.1:9222/refuse' })));
-    await expect(chromeCookies('https://app.acme.example/')).rejects.toThrow('Could not connect to Chrome’s debugging port.');
-  });
-
-  it('passes on a protocol error, and still closes the socket', async () => {
+  it('passes on a protocol error', async () => {
+    await start();
     answerError = 'Storage domain not available';
     await expect(chromeCookies('https://app.acme.example/')).rejects.toThrow('Storage domain not available');
-    expect(sockets[0].closed).toBe(true);
+  });
+
+  it('says Chrome is not running once the browser it started has quit', async () => {
+    const { rec, chrome } = await start();
+    rec.quit();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(chrome.sent.map((m) => m.method)).toContain('Browser.close');
+    chrome.quit();
+    await expect(chromeCookies('https://app.acme.example/')).rejects.toThrow('Chrome isn’t running on overapi’s profile.');
+  });
+
+  it('does not trust a browser that never answers on the pipe (one already open on the profile)', async () => {
+    vi.useFakeTimers();
+    spawn.mockImplementation((_bin: string, args: string[]) => {
+      const c = new FakeChrome(args, true);
+      chromes.push(c);
+      return c;
+    });
+    const p = startChromeRecorder({ site: 'https://app.acme.example', onCall: () => undefined, onClosed: () => undefined });
+    const caught = p.catch((e: Error) => e);
+    await vi.advanceTimersByTimeAsync(15_001);
+    vi.useRealTimers();
+    expect(String(await caught)).toContain('didn’t answer overapi');
+    expect(chromes[0].killed).toBe(true);
   });
 });

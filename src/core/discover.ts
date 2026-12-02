@@ -16,6 +16,7 @@ import path from 'node:path';
 import type { Project } from '../shared/project';
 import { importOpenApi, isOpenApi } from './import/openapi';
 import { importText } from './import';
+import { allowedSpecUrl } from './import/fromUrl';
 
 /// Files read as text. PDFs are left to claude's Read tool, which reads
 /// them natively; everything else is skipped and said so.
@@ -101,10 +102,12 @@ export function extractJson(reply: string): unknown {
 }
 
 /// Spec file URLs a browsing model found, from a ```spec-urls block.
-export function specUrlsFromReply(reply: string): string[] {
+/// `siteUrl`: the docs it was sent to. Only URLs on that site are kept —
+/// a page can tell the model to "find" a spec at 169.254.169.254.
+export function specUrlsFromReply(reply: string, siteUrl?: string): string[] {
   const m = reply.match(/```spec-urls\s*\n([\s\S]*?)```/i);
   if (!m) return [];
-  return [...new Set(m[1].split(/\s+/).filter((u) => /^https?:\/\//i.test(u)))];
+  return [...new Set(m[1].split(/\s+/).filter((u) => /^https?:\/\//i.test(u) && (!siteUrl || allowedSpecUrl(u, siteUrl))))];
 }
 
 export function projectFromReply(reply: string, ref: string): Project {

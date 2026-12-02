@@ -107,6 +107,29 @@ describe('recorder', () => {
     expect(suggestSignIn(p, calls, requestGraph(calls), basePathOf(target))).toBeUndefined();
   });
 
+  it('turns away web pages from other sites, but not apps served from this Mac', async () => {
+    const send = (headers: Record<string, string>) =>
+      new Promise<number>((resolve, reject) => {
+        const r = http.request({ host: '127.0.0.1', port: rec.port, path: '/orders', headers }, (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        });
+        r.on('error', reject);
+        r.end();
+      });
+    const before = calls.length;
+    expect(await send({ origin: 'https://evil.example' })).toBe(403);
+    expect(await send({ origin: 'null' })).toBe(403);
+    expect(await send({ origin: 'http://localhost.evil.example' })).toBe(403);
+    expect(await send({ 'sec-fetch-site': 'cross-site' })).toBe(403);
+    expect(calls.length).toBe(before);
+    expect(await send({ origin: `http://localhost:${rec.port}` })).toBe(200);
+    expect(await send({ origin: 'http://localhost:3000', 'sec-fetch-site': 'cross-site' })).toBe(200);
+    expect(await send({ origin: 'http://127.0.0.1:5173' })).toBe(200);
+    expect(await send({ 'sec-fetch-site': 'same-origin' })).toBe(200);
+    expect(await send({})).toBe(200);
+  });
+
   it('refuses a target that is not a URL', async () => {
     await expect(startRecorder({ target: 'acme', port: 0, onCall: () => undefined })).rejects.toThrow(/not a URL/);
   });

@@ -249,7 +249,38 @@ export type SourceKind = 'openapi' | 'swagger' | 'wsdl' | 'har' | 'postman' | 'g
 /// `runtime`: values kept from earlier responses (captures). They win over
 /// the environment's, being newer.
 export function fillVars(text: string, env: Pick<EnvDef, 'vars'>, runtime?: Record<string, string>): string {
-  return text.replace(/\{\{\s*([A-Za-z_][A-Za-z0-9_.-]*)\s*\}\}/g, (whole, name: string) => runtime?.[name] ?? env.vars?.[name] ?? whole);
+  return fillTemplate(text, env, runtime);
+}
+
+/// `{{name}}` and `${SECRET}` filled in one pass over the text as written.
+/// A value filled in is never read again: a variable or a kept value of
+/// `${ACME_TOKEN}` goes out as those characters, not as the secret — else
+/// a project could send any secret without naming it where approval looks.
+/// `secret` absent: `${…}` stays as written.
+export function fillTemplate(text: string, env: Pick<EnvDef, 'vars'>, runtime?: Record<string, string>, secret?: (name: string) => string): string {
+  return text.replace(/\{\{\s*([A-Za-z_][A-Za-z0-9_.-]*)\s*\}\}|\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (whole, name: string | undefined, ref: string | undefined) =>
+    name !== undefined ? (runtime?.[name] ?? env.vars?.[name] ?? whole) : secret ? secret(ref!) : whole,
+  );
+}
+
+/// A secret's name: what goes in the keychain, an env block, a TOML key.
+export const VAR_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/// `{{names}}` in a base URL's host part (between `scheme://` and the path).
+export function hostVars(baseUrl: string): string[] {
+  const authority = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/([^/?#]*)/.exec(baseUrl)?.[1] ?? '';
+  return [...authority.matchAll(/\{\{\s*([A-Za-z_][A-Za-z0-9_.-]*)\s*\}\}/g)].map((m) => m[1]);
+}
+
+/// A value that would move a base URL to another host when filled into its
+/// host part: `api.acme.com{{p}}` with p = `@evil.example`.
+export const movesHost = (v: string) => /[@/\\#?\s]/.test(v);
+
+/// The secret names a sign-in and certificate read: every one must be a
+/// plain name (VAR_NAME).
+function namedVars(a: AuthSpec | undefined, tls?: TlsDef): unknown[] {
+  const x = (a ?? {}) as Record<string, unknown>;
+  return [x.tokenVar, x.valueVar, x.userVar, x.passVar, x.clientIdVar, x.clientSecretVar, x.refreshTokenVar, x.commandVar, tls?.passphraseVar];
 }
 
 /// What kind of place an environment is, from its name — for colour and
@@ -362,6 +393,16 @@ export function projectProblem(value: unknown): string | null {
   for (const t of p.tools) {
     if (!t || typeof t !== 'object' || typeof t.name !== 'string' || typeof t.path !== 'string' || typeof t.method !== 'string') {
       return 'a tool is missing its name, method or path';
+    }
+  }
+  // Secret names go into shell lines and TOML keys (install.ts): a name
+  // that isn't one could write anything there.
+  const bad = [...p.envs.flatMap((e) => namedVars(e?.auth, e?.tls)), ...p.tools.flatMap((t) => namedVars(t.auth))].find((v) => v !== undefined && v !== '' && !(typeof v === 'string' && VAR_NAME.test(v)));
+  if (bad !== undefined) return `${JSON.stringify(bad)} is not a variable name — letters, digits and _ only`;
+  for (const e of p.envs) {
+    for (const name of hostVars(typeof e?.baseUrl === 'string' ? e.baseUrl : '')) {
+      const v = e.vars?.[name];
+      if (typeof v === 'string' && movesHost(v)) return `${e.name}'s {{${name}}} would change the host its base URL sends to`;
     }
   }
   return null;

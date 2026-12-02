@@ -220,15 +220,30 @@ describe('runClaudeReader', () => {
 
 describe('runCodex', () => {
   it('runs read-only and keeps only the codex part of the transcript', async () => {
-    const run = ai.runCodex('Describe it.', { cwd: '/w' });
+    const run = ai.runCodex('Describe it.');
     const c = last();
     expect(spawned[0].cmd).toBe('codex');
-    expect(spawned[0].args).toEqual(['exec', '--skip-git-repo-check', '--sandbox', 'read-only', '-']);
+    expect(spawned[0].args).toEqual(['exec', '--skip-git-repo-check', '--ignore-user-config', '--ignore-rules', '--ephemeral', '-c', 'mcp_servers={}', '--sandbox', 'read-only', '-']);
     expect(c.stdinWritten).toBe('Describe it.');
     out(c, '[2026-11-10T10:00:00] OpenAI Codex v1\n[2026-11-10T10:00:01] user\nDescribe it.\n');
     out(c, '[2026-11-10T10:00:02] codex\n{"brief": "B"}\n[2026-11-10T10:00:03] tokens_used\n1234\n');
     c.emit('close', 0);
     expect(await run.result).toEqual({ ok: true, output: '{"brief": "B"}' });
+  });
+
+  it('never loads the person\'s config or MCP servers, and starts in an empty temp dir it removes', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const run = ai.runCodex('p');
+    const { args, opts } = spawned[0];
+    expect(args).toContain('--ignore-user-config');
+    expect(args.join(' ')).toContain('-c mcp_servers={}');
+    const cwd = String(opts.cwd);
+    expect(cwd.startsWith(fs.realpathSync(os.tmpdir())) || cwd.startsWith(os.tmpdir())).toBe(true);
+    expect(fs.readdirSync(cwd)).toEqual([]);
+    last().emit('close', 0);
+    await run.result;
+    expect(fs.existsSync(cwd)).toBe(false);
   });
 
   it('falls back to the whole output when there are no markers', async () => {

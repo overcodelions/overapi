@@ -11,7 +11,7 @@ import type { AuthSpec, BodyMode, HttpMethod, JsonSchema, ParamDef, Project, Too
 import { emptyProject, slug, toolId, varPrefix } from '../../shared/project';
 import { nameFromRoute, singular, snake, uniqueNames, distinctNames } from '../../shared/naming';
 import { infer, inferScalar, shapeSummary } from '../schema';
-import { safetyFor } from '../../shared/safety';
+import { graphqlOperations, graphqlSafety, isGraphqlRequest, safetyFor } from '../../shared/safety';
 import { shapeOf } from '../../shared/scenario';
 import { soapRequest, soapSafety } from '../../shared/soap';
 
@@ -54,17 +54,35 @@ export function importHar(doc: Obj, ref?: string): Project {
   const templated = templatePaths(calls.map((s) => s.url.pathname.slice(prefix.length) || '/'));
   // SOAP calls share one address: they split by operation instead.
   const soapOf = (x: Sample) => soapRequest(Object.fromEntries(x.headers.map((h) => [h.name, h.value])), x.body?.text);
+  // GraphQL calls share one address too, and split by operation; a batch
+  // is one call per operation in it.
   const groups = groupBy(
-    calls.map((s, i) => ({ s, path: templated[i], soap: soapOf(s) })),
-    (x) => `${x.s.method} ${x.path}${x.soap ? `#${x.soap.operation}` : ''}`,
+    calls.flatMap((s, i): { s: Sample; path: string; soap: ReturnType<typeof soapRequest> | null; gql?: GqlCall }[] => {
+      const ops = graphqlOf(s);
+      return ops ? ops.map((gql) => ({ s, path: templated[i], soap: null, gql })) : [{ s, path: templated[i], soap: soapOf(s), gql: undefined }];
+    }),
+    (x) => `${x.s.method} ${x.path}${x.soap ? `#${x.soap.operation}` : x.gql ? `#gql:${x.gql.key}` : ''}`,
   );
 
   const tools: ToolDef[] = [];
   for (const items of groups.values()) {
-    const { s: first, path, soap } = items[0];
-    tools.push(soap ? soapToolFrom(path, items.map((x) => x.soap!), items.map((x) => x.s)) : toolFrom(first.method, path, items.map((x) => x.s), auth));
+    const { s: first, path, soap, gql } = items[0];
+    tools.push(
+      soap
+        ? soapToolFrom(path, items.map((x) => x.soap!), items.map((x) => x.s))
+        : gql
+          ? graphqlToolFrom(path, items.map((x) => x.gql!), items.map((x) => x.s))
+          : toolFrom(first.method, path, items.map((x) => x.s), auth),
+    );
   }
   tools.sort((a, b) => a.path.localeCompare(b.path) || a.method.localeCompare(b.method));
+  // Two unnamed GraphQL operations can share a root field.
+  const ids = new Set<string>();
+  for (const t of tools) {
+    let id = t.id;
+    for (let n = 2; ids.has(id); n++) id = `${t.id}-${n}`;
+    ids.add((t.id = id));
+  }
   const names = distinctNames(tools.map((t) => ({ name: t.name, path: t.path })));
   project.tools = tools.map((t, i) => ({ ...t, name: names[i] }));
   return project;
@@ -172,6 +190,70 @@ function soapToolFrom(path: string, seen: NonNullable<ReturnType<typeof soapRequ
   };
 }
 
+interface GqlCall {
+  key: string;
+  query: string;
+  operationName?: string;
+  variables: Record<string, unknown>;
+}
+
+/// The GraphQL operations a POST carried, or null when it isn't GraphQL.
+/// Left as JSON, its `query` would be an argument the agent writes — a
+/// mutation sent through a tool marked read.
+function graphqlOf(s: Sample): GqlCall[] | null {
+  if (s.method !== 'POST' || !s.body) return null;
+  const v = tryJson(s.body.text);
+  const list = Array.isArray(v) ? v : [v];
+  if (!list.length || !list.every(isGraphqlRequest)) return null;
+  return list.map((r) => {
+    // Leading comments dropped: what follows says the operation type.
+    const query = r.query.replace(/^(\s*#[^\n]*\n)*\s*/, '').trim();
+    const operationName = typeof r.operationName === 'string' && r.operationName ? r.operationName : undefined;
+    const variables = r.variables && typeof r.variables === 'object' && !Array.isArray(r.variables) ? r.variables : {};
+    return { key: operationName ?? query.replace(/\s+/g, ' '), query, operationName, variables };
+  });
+}
+
+/// The first root field an operation asks for: `{ orders(first: 5) { … } }` -> orders.
+function rootField(query: string): string | undefined {
+  return /\{\s*(?:[A-Za-z_]\w*\s*:\s*)?([A-Za-z_]\w*)/.exec(query)?.[1];
+}
+
+const RANK: Record<string, number> = { read: 0, write: 1, destructive: 2 };
+
+/// One GraphQL operation seen in traffic: the query is kept as sent and
+/// only its variables become arguments.
+function graphqlToolFrom(path: string, seen: GqlCall[], samples: Sample[]): ToolDef {
+  const last = seen[seen.length - 1];
+  const names = [...new Set(seen.flatMap((g) => Object.keys(g.variables)))];
+  const params: ParamDef[] = names.map((name) => {
+    const values = seen.map((g) => g.variables[name]).filter((v) => v !== undefined && v !== null);
+    return { name, in: 'body', required: seen.every((g) => g.variables[name] !== undefined && g.variables[name] !== null), schema: values.length ? infer(values) : {} };
+  });
+  // Every query seen under this name counts; the strictest class wins.
+  const safety = seen.map((g) => graphqlSafety(g.query, g.operationName)).reduce((a, b) => (RANK[b] > RANK[a] ? b : a));
+  const ops = graphqlOperations(last.query);
+  const type = (last.operationName ? ops.find((o) => o.name === last.operationName) : ops[0])?.type ?? 'query';
+  const label = last.operationName ?? rootField(last.query) ?? type;
+  const example: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(last.variables)) if (!/pass|secret|token|key|auth/i.test(k)) example[k] = v;
+  const responses = samples.map((x) => x.responseText).filter(Boolean).length;
+  return {
+    id: `POST ${path}#${label}`,
+    name: snake(label) || 'graphql_query',
+    description: `GraphQL ${type} ${label}. Inferred from ${seen.length} captured call${seen.length === 1 ? '' : 's'}${responses ? '' : ', none with a response'}.`,
+    ...(Object.keys(example).length ? { example } : {}),
+    enabled: true,
+    safety,
+    method: 'POST',
+    path,
+    params,
+    bodyMode: 'graphql',
+    graphql: { query: last.query, ...(last.operationName ? { operationName: last.operationName } : {}) },
+    origin: { samples: seen.length },
+  };
+}
+
 function toolFrom(method: HttpMethod, path: string, samples: Sample[], auth: AuthSpec): ToolDef {
   const params: ParamDef[] = [];
   for (const m of path.matchAll(/\{([^}]+)\}/g)) {
@@ -268,7 +350,7 @@ function toolFrom(method: HttpMethod, path: string, samples: Sample[], auth: Aut
     ...(Object.keys(example).length ? { example } : {}),
     ...(returns ? { returns } : {}),
     enabled: true,
-    safety: safetyFor(method, path),
+    safety: safetyFor(method, path, { mode: bodyMode, schema: params.find((p) => p.in === 'body' && p.name === 'body')?.schema }),
     method,
     path,
     params,

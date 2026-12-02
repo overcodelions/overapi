@@ -10,6 +10,7 @@
 import { app, safeStorage } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 
 type Store = Record<string, Record<string, string>>;
 
@@ -61,10 +62,61 @@ export function setSecret(project: string, name: string, value: string): { ok: b
 
 /// Forgets every secret saved for a project — when it is deleted.
 export function clearSecrets(project: string): void {
+  const a = readApprovals();
+  if (a[project]) {
+    delete a[project];
+    writeApprovals(a);
+  }
   const s = read();
   if (!s[project]) return;
   delete s[project];
   write(s);
+}
+
+// ---- token commands: run only as the person approved them -------------------
+//
+// Any secret can be set from the window, so a value alone is not consent to
+// run it. A command runs only when the person confirmed that exact text in a
+// dialog main showed them; the approval is a digest of it, so a changed
+// command — set by anyone — needs approving again.
+
+const approvalsFile = () => path.join(app.getPath('userData'), 'approved-commands.json');
+
+function readApprovals(): Store {
+  try {
+    return JSON.parse(fs.readFileSync(approvalsFile(), 'utf8')) as Store;
+  } catch {
+    return {};
+  }
+}
+
+function writeApprovals(s: Store): void {
+  fs.mkdirSync(path.dirname(approvalsFile()), { recursive: true });
+  const tmp = `${approvalsFile()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(s, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, approvalsFile());
+}
+
+export const commandDigest = (project: string, name: string, command: string) => createHash('sha256').update(`${project}\u0000${name}\u0000${command}`).digest('hex');
+
+/// Records that the person approved the command saved now under `name`.
+export function approveCommand(project: string, name: string): boolean {
+  const value = getSecret(project, name);
+  if (!value) return false;
+  const a = readApprovals();
+  a[project] = { ...(a[project] ?? {}), [name]: commandDigest(project, name, value) };
+  writeApprovals(a);
+  return true;
+}
+
+export function commandApproved(project: string, name: string): boolean {
+  const value = getSecret(project, name);
+  return !!value && readApprovals()[project]?.[name] === commandDigest(project, name, value);
+}
+
+/// The keychain, for commands: only a command as the person approved it.
+export function commandSource(project: string): (name: string) => string | undefined {
+  return (name) => (commandApproved(project, name) ? getSecret(project, name) : undefined);
 }
 
 export function keychainSource(project: string): (name: string) => string | undefined {

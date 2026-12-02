@@ -2,17 +2,20 @@
 // only a real browser has: a password manager, other extensions, saved
 // sign-ins.
 //
-// overapi launches the installed Chrome (or Brave, Edge, Chromium) with
-// remote debugging, on a profile of its own: Chrome refuses debugging on the
-// everyday profile, and a separate one keeps overapi out of everything else
-// the person does. Extensions installed there stay. The calls come through
-// the DevTools socket into the same network tap as overapi's own window.
+// overapi launches the installed Chrome (or Brave, Edge, Chromium) on a
+// profile of its own: Chrome refuses debugging on the everyday profile, and
+// a separate one keeps overapi out of everything else the person does.
+// Extensions installed there stay. DevTools talks over a pipe to the
+// process overapi started — never a port, which anything on the Mac could
+// connect to while the browser stays open — and the calls come through it
+// into the same network tap as overapi's own window.
 
 import { app } from 'electron';
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { Readable, Writable } from 'node:stream';
 import type { RecordedCall } from '../shared/recording';
 import { createTap, ENABLE_NETWORK, type Tap } from './networkTap';
 import { normalizeSite } from './browserRecorder';
@@ -36,116 +39,150 @@ export function findChrome(): { name: string; bin: string } | null {
 }
 
 /// overapi's own profile in that browser — kept between recordings, so
-/// extensions and sign-ins installed there stay.
+/// extensions and sign-ins installed there stay. Its cookies are sessions:
+/// this user's alone.
 const profileDir = () => path.join(app.getPath('userData'), 'chrome-profile');
 
-/// A DevTools socket: commands with replies, events, flat sessions.
-class Cdp {
+type Listener = (method: string, params: any, sessionId?: string) => void;
+
+/// DevTools over the browser's pipe: commands with replies, events, flat
+/// sessions. One per browser overapi started, shared by its recordings.
+export class Cdp {
   private id = 0;
   private waiting = new Map<number, { ok: (v: any) => void; fail: (e: Error) => void }>();
-  private listeners: ((method: string, params: any, sessionId?: string) => void)[] = [];
-  onClose: () => void = () => undefined;
-  private constructor(private ws: WebSocket) {
-    ws.onmessage = (ev) => {
-      const m = JSON.parse(String(ev.data));
-      if (m.id !== undefined) {
-        const w = this.waiting.get(m.id);
-        this.waiting.delete(m.id);
-        if (m.error) w?.fail(new Error(m.error.message));
-        else w?.ok(m.result);
-      } else for (const l of this.listeners) l(m.method, m.params, m.sessionId);
-    };
-    ws.onclose = () => {
-      for (const w of this.waiting.values()) w.fail(new Error('Chrome closed the connection.'));
-      this.waiting.clear();
-      this.onClose();
-    };
+  private listeners = new Set<Listener>();
+  private closers = new Set<() => void>();
+  closed = false;
+  constructor(private write: (message: string) => void) {}
+  /// One message from the browser.
+  feed(message: string): void {
+    let m: any;
+    try {
+      m = JSON.parse(message);
+    } catch {
+      return;
+    }
+    if (m.id !== undefined) {
+      const w = this.waiting.get(m.id);
+      this.waiting.delete(m.id);
+      if (m.error) w?.fail(new Error(m.error.message));
+      else w?.ok(m.result);
+    } else for (const l of [...this.listeners]) l(m.method, m.params, m.sessionId);
   }
-  static connect(url: string): Promise<Cdp> {
-    return new Promise((resolve, reject) => {
-      const ws = new WebSocket(url);
-      ws.onopen = () => resolve(new Cdp(ws));
-      ws.onerror = () => reject(new Error('Could not connect to Chrome’s debugging port.'));
-    });
+  /// The pipe closed: the browser quit.
+  end(): void {
+    if (this.closed) return;
+    this.closed = true;
+    for (const w of this.waiting.values()) w.fail(new Error('Chrome closed the connection.'));
+    this.waiting.clear();
+    for (const c of [...this.closers]) c();
   }
   send<T = any>(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> {
+    if (this.closed) return Promise.reject(new Error('Chrome closed the connection.'));
     const id = ++this.id;
     return new Promise((ok, fail) => {
       this.waiting.set(id, { ok, fail });
-      this.ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+      try {
+        this.write(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+      } catch (e) {
+        this.waiting.delete(id);
+        fail(e as Error);
+      }
     });
   }
-  on(fn: (method: string, params: any, sessionId?: string) => void): void {
-    this.listeners.push(fn);
+  on(fn: Listener): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
   }
-  close(): void {
-    try {
-      this.ws.close();
-    } catch {
-      /* gone */
-    }
+  onClose(fn: () => void): () => void {
+    this.closers.add(fn);
+    return () => this.closers.delete(fn);
   }
 }
 
-/// Launches the browser on overapi's profile (or finds it already running
-/// there) and connects to it.
+/// `--remote-debugging-pipe`: the browser reads commands on fd 3 and
+/// writes on fd 4, each message ended by a NUL.
+export function pipeCdp(child: ChildProcess): Cdp {
+  const toChrome = child.stdio[3] as Writable;
+  const fromChrome = child.stdio[4] as Readable;
+  const cdp = new Cdp((m) => toChrome.write(`${m}\0`));
+  let buf = '';
+  fromChrome.setEncoding('utf8');
+  fromChrome.on('data', (chunk: string) => {
+    buf += chunk;
+    let i: number;
+    while ((i = buf.indexOf('\0')) >= 0) {
+      const m = buf.slice(0, i);
+      buf = buf.slice(i + 1);
+      cdp.feed(m);
+    }
+  });
+  const end = () => cdp.end();
+  fromChrome.on('close', end);
+  fromChrome.on('error', end);
+  toChrome.on('error', end);
+  child.on('exit', end);
+  child.on('error', end);
+  return cdp;
+}
+
+/// The browser overapi started and holds the pipe to, while it runs.
+let running: { cdp: Cdp; name: string } | null = null;
+
+/// Launches the browser on overapi's profile — or uses the one already
+/// started — and connects to it.
 async function launch(): Promise<{ cdp: Cdp; name: string }> {
+  if (running && !running.cdp.closed) return running;
   const found = findChrome();
   if (!found) throw new Error('No Chrome found — install Google Chrome (or Brave, Edge or Chromium), or record in overapi’s own window.');
   const dir = profileDir();
-  fs.mkdirSync(dir, { recursive: true });
-  const portFile = path.join(dir, 'DevToolsActivePort');
-  // Already running on this profile from an earlier recording? Use it.
-  const existing = await endpoint(portFile);
-  if (existing) return { cdp: await Cdp.connect(existing), name: found.name };
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(dir, 0o700);
+  // From versions that opened a debugging port.
+  fs.rmSync(path.join(dir, 'DevToolsActivePort'), { force: true });
+  const child = spawn(found.bin, [`--user-data-dir=${dir}`, '--remote-debugging-pipe', '--no-first-run', '--no-default-browser-check', 'about:blank'], {
+    detached: true,
+    stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
+  });
+  const cdp = pipeCdp(child);
+  // The pipe answering is the browser we started answering — not one left
+  // open on this profile, which takes the launch over and closes the pipe.
+  let timer: NodeJS.Timeout | undefined;
   try {
-    fs.rmSync(portFile, { force: true });
+    await Promise.race([
+      cdp.send('Browser.getVersion'),
+      new Promise((_r, fail) => (timer = setTimeout(() => fail(new Error('timeout')), 15_000))),
+    ]);
   } catch {
-    /* fine */
+    try {
+      child.kill();
+    } catch {
+      /* gone */
+    }
+    cdp.end();
+    throw new Error(`${found.name} didn’t answer overapi. If it’s already open on overapi’s profile from before, quit it and try again.`);
+  } finally {
+    clearTimeout(timer);
   }
-  const child = spawn(found.bin, [`--user-data-dir=${dir}`, '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check', 'about:blank'], { detached: true, stdio: 'ignore' });
-  child.unref();
-  for (let i = 0; i < 60; i++) {
-    await new Promise((r) => setTimeout(r, 250));
-    const url = await endpoint(portFile);
-    if (url) return { cdp: await Cdp.connect(url), name: found.name };
-  }
-  throw new Error(`${found.name} started but didn’t open its debugging port. Quit it and try again.`);
-}
-
-/// The browser's DevTools socket, if one is answering for this profile.
-async function endpoint(portFile: string): Promise<string | null> {
-  let port: string;
-  try {
-    port = fs.readFileSync(portFile, 'utf8').split('\n')[0].trim();
-  } catch {
-    return null;
-  }
-  if (!/^\d+$/.test(port)) return null;
-  try {
-    const r = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1000) });
-    return ((await r.json()) as { webSocketDebuggerUrl?: string }).webSocketDebuggerUrl ?? null;
-  } catch {
-    return null;
-  }
+  const live = { cdp, name: found.name };
+  running = live;
+  cdp.onClose(() => {
+    if (running === live) running = null;
+  });
+  return live;
 }
 
 /// Cookies overapi's Chrome profile holds for a URL, HttpOnly ones
-/// included — while that Chrome is running, recording or not.
+/// included — while the Chrome overapi started is running, recording or not.
 export async function chromeCookies(url: string): Promise<{ name: string; value: string }[]> {
-  const ws = await endpoint(path.join(profileDir(), 'DevToolsActivePort'));
-  if (!ws) throw new Error('Chrome isn’t running on overapi’s profile. Use “Sign in again” to open it, sign in, then close the tab.');
-  const cdp = await Cdp.connect(ws);
-  try {
-    const { cookies } = await cdp.send<{ cookies: { name: string; value: string; domain: string; path: string }[] }>('Storage.getCookies');
-    const u = new URL(url);
-    return cookies
-      .filter((c) => (c.domain.startsWith('.') ? u.hostname === c.domain.slice(1) || u.hostname.endsWith(c.domain) : u.hostname === c.domain))
-      .filter((c) => pathMatches(u.pathname, c.path || '/'))
-      .map((c) => ({ name: c.name, value: c.value }));
-  } finally {
-    cdp.close();
-  }
+  const live = running && !running.cdp.closed ? running : null;
+  if (!live) throw new Error('Chrome isn’t running on overapi’s profile. Use “Sign in again” to open it, sign in, then close the tab.');
+  const { cookies } = await live.cdp.send<{ cookies: { name: string; value: string; domain: string; path: string }[] }>('Storage.getCookies');
+  const u = new URL(url);
+  return cookies
+    .filter((c) => (c.domain.startsWith('.') ? u.hostname === c.domain.slice(1) || u.hostname.endsWith(c.domain) : u.hostname === c.domain))
+    .filter((c) => pathMatches(u.pathname, c.path || '/'))
+    .map((c) => ({ name: c.name, value: c.value }));
 }
 
 export interface ChromeRecorder {
@@ -173,10 +210,14 @@ export async function startChromeRecorder(opts: { site: string; onCall: (c: Reco
     if (closed) return;
     closed = true;
     for (const t of taps.values()) t.stop();
-    cdp.close();
+    off();
+    offClose();
+    // The browser stays; this recording lets go of its tabs.
+    void cdp.send('Target.setAutoAttach', { autoAttach: false, waitForDebuggerOnStart: false, flatten: true }).catch(() => undefined);
+    for (const s of primary.values()) void cdp.send('Target.detachFromTarget', { sessionId: s }).catch(() => undefined);
     opts.onClosed();
   };
-  cdp.onClose = done;
+  const offClose = cdp.onClose(done);
 
   /// One listener per tab: auto-attach and an explicit attach can both
   /// hand us a session for the same tab, and two would record each call twice.
@@ -197,7 +238,7 @@ export async function startChromeRecorder(opts: { site: string; onCall: (c: Reco
     taps.set(sessionId, tap);
     await cdp.send(...ENABLE_NETWORK, sessionId).catch(() => undefined);
   };
-  cdp.on((method, params, sessionId) => {
+  const off = cdp.on((method, params, sessionId) => {
     if (method === 'Target.attachedToTarget' && params.targetInfo.type === 'page') {
       pages.add(params.targetInfo.targetId);
       claim(params.targetInfo.targetId, params.sessionId);

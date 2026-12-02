@@ -49,6 +49,38 @@ function sameOrigin(href: string, origin: string): boolean {
   }
 }
 
+/// What a link's own words can't hide: an icon-only /logout, or
+/// /items/42/delete?confirm=1 under a harmless label. Whole words in the
+/// path and query (so /orders and /news still read), plus a few that act
+/// wherever they appear (deleteItem, signout).
+const ACT_WORDS = 'buy|pay|checkout|basket|cart|order|delete|remove|destroy|send|post|submit|save|publish|sign-?(?:in|out|up)|signin|signout|signup|log-?(?:in|out|off)|login|logout|logoff|register|subscribe|unsubscribe|optout|opt-out|share|download|print|report|vote|predict|enter|join|follow|unfollow|like|unlike|comment|ticket|bet|donate|contact|email|apply|confirm|cancel|reset|revoke|approve|reject|archive|edit|new|create|update|add|purchase';
+const UNSAFE_HREF = new RegExp(`(?:^|[^a-z0-9])(?:${ACT_WORDS})(?=$|[^a-z0-9])`, 'i');
+const ACTS_ANYWHERE = /delete|destroy|remove|purge|logout|logoff|signout|sign-out|log-out|unsubscribe|optout|opt-out/i;
+/// The same words as the page script's: what a label must not say.
+const UNSAFE_LABEL = /buy|pay|checkout|basket|cart|order|delete|remove|send|post|submit|save|publish|sign ?(in|out|up)|log ?(in|out)|register|subscribe|unsubscribe|share|download|print|report|vote|predict|enter|join|follow|like|comment|ticket|bet|donate|contact|email|apply/i;
+
+/// A link the explorer may follow: its label and its address both read
+/// as reading. A link with no label at all (an icon) is followed only
+/// when its address has no query to act on.
+export function safeLink(href: string, text: string): boolean {
+  let u: URL;
+  try {
+    u = new URL(href);
+  } catch {
+    return false;
+  }
+  let where = `${u.pathname}${u.search}`;
+  try {
+    where = decodeURIComponent(where);
+  } catch {
+    // Use it as given.
+  }
+  if (UNSAFE_HREF.test(where) || ACTS_ANYWHERE.test(where)) return false;
+  const label = text.trim();
+  if (!label) return !u.search;
+  return !UNSAFE_LABEL.test(label);
+}
+
 /// /clubs/1/acme-rovers → /clubs/{id}/{name}: the kind of page.
 export function pageKind(url: string): string {
   try {
@@ -71,7 +103,7 @@ export function pageKind(url: string): string {
 /// the rules — then report the links. Plain JS, as executeJavaScript
 /// takes it; nothing from overapi is left behind on the page.
 const PAGE_SCRIPT = String.raw`(async (perControl) => {
-  const UNSAFE = /buy|pay|checkout|basket|cart|order|delete|remove|send|post|submit|save|publish|sign ?(in|out|up)|log ?(in|out)|register|subscribe|unsubscribe|share|download|print|report|vote|predict|enter|join|follow|like|comment|ticket|bet|donate|contact|email|apply/i;
+  const UNSAFE = /${UNSAFE_LABEL.source}/i;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden'; };
   const label = (el) => (el.innerText || el.getAttribute('aria-label') || el.title || '').trim().slice(0, 60);
@@ -192,6 +224,7 @@ export async function explore(
     // before those that don't.
     const wanted = hooks.wanted();
     const next = found.links
+      .filter((l) => typeof l?.href === 'string' && safeLink(l.href, typeof l.text === 'string' ? l.text : ''))
       .map((l) => l.href.split('#')[0])
       .filter((h) => sameOrigin(h, origin) && !/\.(pdf|jpe?g|png|gif|svg|zip|mp4|mp3|ics)(\?|$)/i.test(h) && !visited.has(h))
       .filter((h, i, all) => all.indexOf(h) === i)

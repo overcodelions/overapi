@@ -8,8 +8,11 @@
 // other MCP servers, nothing that prompts.
 
 import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { createServer, type ServeOptions } from '../core/server';
@@ -28,7 +31,7 @@ export async function startAskServer(opts: Omit<ServeOptions, 'readOnly'>): Prom
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: () => randomUUID() });
   await server.connect(transport);
   const httpServer = http.createServer(async (req, res) => {
-    if (req.headers.authorization !== `Bearer ${token}` || !req.url?.startsWith('/mcp')) {
+    if (!sameKey(req.headers.authorization, `Bearer ${token}`) || !req.url?.startsWith('/mcp')) {
       res.writeHead(401).end();
       return;
     }
@@ -57,17 +60,35 @@ export async function startAskServer(opts: Omit<ServeOptions, 'readOnly'>): Prom
   };
 }
 
+/// The key, compared in constant time.
+export function sameKey(given: string | undefined, want: string): boolean {
+  const a = Buffer.from(given ?? '', 'utf8');
+  const b = Buffer.from(want, 'utf8');
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
 const SERVER = 'api';
 
+/// The MCP config — the key with it — in a file only this user can read,
+/// not on the command line where any process can see it.
+export function writeMcpConfig(url: string, token: string): { file: string; remove: () => void } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'overapi-ask-'));
+  fs.chmodSync(dir, 0o700);
+  const file = path.join(dir, 'mcp.json');
+  fs.writeFileSync(file, JSON.stringify({ mcpServers: { [SERVER]: { type: 'http', url, headers: { Authorization: `Bearer ${token}` } } } }), { mode: 0o600, flag: 'wx' });
+  return { file, remove: () => fs.rmSync(dir, { recursive: true, force: true }) };
+}
+
 export function runAsk(opts: { bin: string; question: string; history?: { question: string; answer: string }[]; title: string; url: string; token: string; model?: string; onEvent: (e: AskEvent) => void }): { done: Promise<void>; stop: () => void } {
-  const mcp = JSON.stringify({ mcpServers: { [SERVER]: { type: 'http', url: opts.url, headers: { Authorization: `Bearer ${opts.token}` } } } });
+  const mcp = writeMcpConfig(opts.url, opts.token);
   const args = [
     '-p',
     '-',
     '--output-format=stream-json',
     '--verbose',
     '--mcp-config',
-    mcp,
+    mcp.file,
+    '--restricted',
     '--strict-mcp-config',
     '--tools=',
     `--allowedTools=mcp__${SERVER}`,
@@ -83,7 +104,13 @@ export function runAsk(opts: { bin: string; question: string; history?: { questi
     ? `This is a follow-up. The conversation so far:\n\n${past.map((t) => `Question: ${t.question}\nYour answer: ${t.answer.slice(0, 4000)}`).join('\n\n')}\n\n`
     : '';
   const prompt = `${earlier}Answer this question using the ${opts.title} tools you have. Call the tools you need — look things up rather than guessing — and when a tool needs an id, find it with another tool first. Then answer briefly and plainly, with the facts you found.\n\nQuestion: ${opts.question}`;
-  const child = spawn(opts.bin, args, { env: process.env });
+  let child: import('node:child_process').ChildProcessWithoutNullStreams;
+  try {
+    child = spawn(opts.bin, args, { env: process.env });
+  } catch (e) {
+    mcp.remove();
+    throw e;
+  }
   const started = Date.now();
   let pending = '';
   let stderr = '';
@@ -127,10 +154,12 @@ export function runAsk(opts: { bin: string; question: string; history?: { questi
   child.stdin.end();
   const done = new Promise<void>((resolve) => {
     child.on('error', () => {
+      mcp.remove();
       opts.onEvent({ kind: 'error', text: 'claude is not installed or not on your PATH.' });
       resolve();
     });
     child.on('close', () => {
+      mcp.remove();
       if (pending) handle(pending);
       if (!finished) opts.onEvent({ kind: 'error', text: stderr.trim().split('\n').slice(-2).join(' ') || 'claude stopped before answering.' });
       resolve();

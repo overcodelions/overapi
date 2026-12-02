@@ -140,6 +140,36 @@ describe('scenarioFromCalls', () => {
     expect(sc.steps[3].recorded).toEqual({ status: 500, ms: 7 });
   });
 
+  it('keeps recorded passwords and keys out of the steps: ${VAR}s instead, and a sign-in keeps its saved example', () => {
+    const tools = [
+      tool('POST /auth/login', [prm('username', 'body'), prm('password', 'body')], { bodyMode: 'json-fields', example: { username: 'ada', password: '${ACME_PASSWORD}' } }),
+      tool('GET /search', [prm('q', 'query'), prm('api_key', 'query')]),
+      tool('POST /webhooks', [], { bodyMode: 'json-whole' }),
+      tool('POST /books', [prm('title', 'body'), prm('author', 'body'), prm('clientSecret', 'body')], { bodyMode: 'json-fields' }),
+    ];
+    const q: Project = { ...p, envs: [], tools };
+    const calls = [
+      call('POST', '/auth/login', { requestBody: JSON.stringify({ username: 'ada', password: 'hunter2' }) }),
+      call('GET', '/search?q=lamp&api_key=sk_live_123'),
+      call('POST', '/webhooks', { requestBody: JSON.stringify({ url: 'https://acme.example/hook', signing: { secret: 'whsec_1', retries: 3 }, tokens: ['t1'] }) }),
+      call('POST', '/books', { requestBody: JSON.stringify({ title: 'Dune', author: 'Herbert', clientSecret: 'cs_1' }) }),
+    ];
+    const sc = scenarioFromCalls(q, calls, [], '', 'x');
+    expect(sc.steps.map((s) => s.args)).toEqual([
+      { username: 'ada', password: '${ACME_PASSWORD}' },
+      { q: 'lamp', api_key: '${ACME_API_KEY}' },
+      { body: { url: 'https://acme.example/hook', signing: { secret: '${ACME_SECRET}', retries: 3 }, tokens: ['${ACME_TOKENS}'] } },
+      { title: 'Dune', author: 'Herbert', clientSecret: '${ACME_CLIENT_SECRET}' },
+    ]);
+    expect(JSON.stringify(sc)).not.toMatch(/hunter2|sk_live|whsec|cs_1/);
+  });
+
+  it('a sign-in with no saved example sends no recorded body at all', () => {
+    const q: Project = { ...p, tools: [tool('POST /oauth/token', [prm('grant_type', 'body'), prm('code', 'body')], { bodyMode: 'form' })] };
+    const sc = scenarioFromCalls(q, [call('POST', '/oauth/token', { requestBody: 'grant_type=authorization_code&code=abc123' })], [], '', 'x');
+    expect(sc.steps[0].args).toEqual({});
+  });
+
   it('stops at 60 steps', () => {
     const many = Array.from({ length: 70 }, (_, i) => call('GET', `/partners/${i + 1}`));
     expect(scenarioFromCalls(p, many, [], '', 'x').steps).toHaveLength(60);

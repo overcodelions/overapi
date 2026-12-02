@@ -13,6 +13,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { importText } from './import';
+import { readCapped } from './import/fromUrl';
 
 export interface LocalServer {
   port: number;
@@ -108,7 +109,7 @@ async function get(url: string, ms: number): Promise<{ status: number; type: str
   const t = setTimeout(() => c.abort(), ms);
   try {
     const r = await fetch(url, { signal: c.signal, redirect: 'manual', headers: { accept: 'application/json, text/html;q=0.9, */*;q=0.5' } });
-    const text = (await r.text()).slice(0, 200_000);
+    const text = (await readCapped(r, 2 * 1024 * 1024)).slice(0, 200_000);
     return { status: r.status, type: r.headers.get('content-type') ?? '', text };
   } catch {
     return null;

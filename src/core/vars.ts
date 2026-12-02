@@ -31,7 +31,16 @@ export function parseDotenv(text: string): Record<string, string> {
 
 export function dotenvBeside(projectPath: string): Record<string, string> {
   try {
-    return parseDotenv(fs.readFileSync(path.join(path.dirname(projectPath), '.env'), 'utf8'));
+    const file = path.join(path.dirname(projectPath), '.env');
+    // A .env that is a link could be any file on this machine, read as
+    // secrets and sent wherever the project says: only a real file counts.
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    try {
+      if (!fs.fstatSync(fd).isFile()) return {};
+      return parseDotenv(fs.readFileSync(fd, 'utf8'));
+    } finally {
+      fs.closeSync(fd);
+    }
   } catch {
     return {};
   }

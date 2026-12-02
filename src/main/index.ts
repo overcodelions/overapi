@@ -19,13 +19,14 @@ import { commandToken } from '../core/commandToken';
 import type { IPCInvokeMap, MainEvent, ProjectRef, SecretSource } from '../shared/ipc';
 import type { ServeCommand } from '../shared/install';
 import { GUIDES, MORE_HELP } from '../shared/help';
-import { emptyProject, slug, varPrefix, type EnvDef, type Project } from '../shared/project';
+import { emptyProject, secretNames, slug, varPrefix, type EnvDef, type Project } from '../shared/project';
 import { isSystemFile, SYSTEM_FILE, type SystemDef, type SystemRef } from '../shared/system';
 import { extractSeen, seenKey, seenPath, type SeenValue } from '../shared/seen';
 import { findLinks } from '../shared/chains';
 import type { SeenSuggestions } from '../shared/ipc';
 import { nameForOrigin } from '../core/import/har';
 import { applyUpdatePrefs, checkNow, downloadNow, initAutoUpdater, quitAndInstall } from './updater';
+import { cleanServerName, commandVarsOf, describeStdio, isKnownProject, isKnownSystem, isOwnPage, pickProjectFields, publicError, stdioKey, stdioStart, trashTarget, trustDetail } from './guards';
 
 const serveAt = process.argv.indexOf('serve');
 const SERVE = serveAt > 0 && process.argv.slice(serveAt + 1).some((a) => a.endsWith('.json'));
@@ -41,8 +42,24 @@ if (SERVE) {
   app.dock?.hide();
   void app.whenReady().then(async () => {
     const [{ run }, { keychainSource }, st, { trustFingerprint }] = await Promise.all([import('../cli/index'), import('./secrets'), import('./appState'), import('../core/trust')]);
+    const { commandApproved } = await import('./secrets');
+    const { readProject } = await import('../core/projectFile');
+    // A token command runs only as the person approved it in the app: the
+    // keychain answers for a name the project runs as a command only then.
+    const guarded = (p: string) => {
+      const keychain = keychainSource(p);
+      return (name: string) => {
+        let commands: string[] = [];
+        try {
+          commands = commandVarsOf(readProject(p));
+        } catch {
+          // Unreadable: serve refuses it anyway.
+        }
+        return commands.includes(name) && !commandApproved(p, name) ? undefined : keychain(name);
+      };
+    };
     // Only what the app has approved gets its secrets.
-    await run(process.argv.slice(serveAt), serveCommand(), keychainSource, (p, project) => st.trustOf(p) === trustFingerprint(project));
+    await run(process.argv.slice(serveAt), serveCommand(), guarded, (p, project) => st.trustOf(p) === trustFingerprint(project));
   });
 } else {
   startApp();
@@ -67,6 +84,7 @@ const asset = (file: string) => path.join(app.getAppPath(), 'build', file);
 
 function startApp(): void {
   const DEV_URL = process.env.VITE_DEV_SERVER_URL;
+  const RENDERER = path.join(__dirname, '..', 'renderer', 'index.html');
   let win: BrowserWindow | null = null;
   let tray: Tray | null = null;
   /// Rebuilds the menu bar menu: overapi's state at a glance — above all,
@@ -112,9 +130,10 @@ function startApp(): void {
 
   function handle<K extends keyof IPCInvokeMap>(channel: K, fn: (...args: Parameters<IPCInvokeMap[K]>) => ReturnType<IPCInvokeMap[K]> | Promise<ReturnType<IPCInvokeMap[K]>>): void {
     ipcMain.handle(channel, (e, ...args) => {
-      // Only the app's own window: never a page a recording window loaded.
-      const from = e.senderFrame?.url ?? '';
-      const ours = DEV_URL ? from.startsWith(DEV_URL) : from.startsWith('file://') && from.includes('/renderer/index.html');
+      // Only the app's own window, its top frame, showing the app's own
+      // page: never a recording window, a frame, or a page it was sent to.
+      const frame = e.senderFrame;
+      const ours = !!win && !win.isDestroyed() && e.sender === win.webContents && !!frame && frame.parent === null && isOwnPage(frame.url, { dev: DEV_URL, file: RENDERER });
       if (!ours) throw new Error(`overapi refused ${channel}: not from the app’s window.`);
       return fn(...(args as Parameters<IPCInvokeMap[K]>));
     });
@@ -138,8 +157,10 @@ function startApp(): void {
     /// Saves a project from the app. One that was approved (or is new)
     /// stays approved through the person's own edits; one waiting for
     /// review keeps waiting — editing it here doesn't approve it.
-    const saveFromApp = (file: string, project: Project) => {
-      let approved = true;
+    /// `made`: overapi is making it now (create) — the only way a file not
+    /// already approved on disk starts out approved.
+    const saveFromApp = (file: string, project: Project, made = false) => {
+      let approved = made;
       if (fs.existsSync(file)) {
         try {
           approved = st.trustOf(file) === trustFingerprint(core.readProject(file));
@@ -147,8 +168,41 @@ function startApp(): void {
           approved = false;
         }
       }
-      core.writeProject(file, project);
-      if (approved) st.trustProject(file, trustFingerprint(project));
+      // Only a project's own fields: never whatever else the window sent.
+      const clean = pickProjectFields(project);
+      core.writeProject(file, clean);
+      if (approved) st.trustProject(file, trustFingerprint(clean));
+    };
+    /// Paths the window may name: projects and workspaces overapi knows.
+    /// The person's projects, and the members of their workspaces.
+    const knownProjects = () => {
+      const out = st.listProjects();
+      for (const f of st.listSystems()) {
+        try {
+          out.push(...readSystem(f).members);
+        } catch {
+          // Unreadable: its members aren't vouched for.
+        }
+      }
+      return out;
+    };
+    const knownProject = (p: unknown): p is string => isKnownProject(p, knownProjects());
+    const knownSystem = (p: unknown): p is string => isKnownSystem(p, st.listSystems(), SYSTEM_FILE);
+    const unknownPath = (p: unknown) => `overapi doesn’t know ${typeof p === 'string' ? path.basename(p) : 'that file'} — open it first.`;
+    /// A project read for the window: a known one, its errors without its bytes.
+    const readKnown = (p: unknown): Project => {
+      if (!knownProject(p)) throw new Error(unknownPath(p));
+      try {
+        return core.readProject(p);
+      } catch (e) {
+        throw new Error(publicError(e, p));
+      }
+    };
+    /// The window's parent for a native dialog, when it's open.
+    const confirm = async (opts: { message: string; detail: string; ok: string }) => {
+      const o = { type: 'warning' as const, buttons: [opts.ok, 'Cancel'], defaultId: 1, cancelId: 1, noLink: true, message: opts.message, detail: opts.detail };
+      const r = win && !win.isDestroyed() ? await dialog.showMessageBox(win, o) : await dialog.showMessageBox(o);
+      return r.response === 0;
     };
     // The first run with approvals: projects already here are the person's own.
     if (!st.hasTrustStore()) {
@@ -166,9 +220,24 @@ function startApp(): void {
     const pickedFiles = new Set<string>();
     // Nothing secret in it: nothing to review.
     handle('trust:status', (p, project) => ({ trusted: !projectUsesSecrets(project) || !blockedFor(p, project), summary: trustSummary(project) }));
-    handle('trust:allow', (p, project) => {
+    // Approval is the person's, given here in main's own dialog, for the
+    // project as it is on disk — never a version the window describes.
+    handle('trust:allow', async (p) => {
+      let project: Project;
+      try {
+        project = readKnown(p);
+      } catch {
+        return false;
+      }
+      const ok = await confirm({
+        message: `Let ${project.title || project.name} use your secrets?`,
+        detail: `${path.basename(path.dirname(p))}/${path.basename(p)}\n\n${trustDetail(trustSummary(project))}`,
+        ok: 'Allow',
+      });
+      if (!ok) return false;
       if (reviewAll) allowedThisRun.add(p);
       else st.trustProject(p, trustFingerprint(project));
+      return true;
     });
     const { detectTools } = await import('../core/ai');
     const { discover, cancelDiscovery } = await import('./discovery');
@@ -190,12 +259,29 @@ function startApp(): void {
     };
     const create = (project: Project) => {
       const file = homeFor(project.name);
-      saveFromApp(file, project);
+      saveFromApp(file, project, true);
       fs.writeFileSync(path.join(path.dirname(file), '.gitignore'), '.env\n');
       st.rememberProject(file);
       return file;
     };
-    const vars = (p: string) => withKeychain(secrets.keychainSource(p), core.varSource(p));
+    /// Secrets for a project. A token command comes only from the keychain,
+    /// and only as the person approved it (secrets.commandSource).
+    const vars = (p: string) => {
+      const v = withKeychain(secrets.keychainSource(p), core.varSource(p));
+      v.keychain = secrets.commandSource(p);
+      return v;
+    };
+    /// Before a call that may run a token command: one saved but never
+    /// approved (set before approvals, or by something other than the
+    /// person) is shown, exactly, and runs only if they say so.
+    const approveCommands = async (p: string, project: Pick<Project, 'envs' | 'tools'>) => {
+      for (const name of commandVarsOf(project)) {
+        const command = secrets.getSecret(p, name);
+        if (!command || secrets.commandApproved(p, name)) continue;
+        const ok = await confirm({ message: 'Run this command for a sign-in token?', detail: `Saved as ${name} for ${path.basename(path.dirname(p))}/${path.basename(p)}. overapi runs it in your login shell:\n\n${command}`, ok: 'Run it' });
+        if (ok) secrets.approveCommand(p, name);
+      }
+    };
 
     // Probing the CLIs spawns two processes; a slow shell or a wedged CLI
     // must never hold the window on its splash. Start it now, answer with
@@ -234,11 +320,15 @@ function startApp(): void {
       if (!env || env.auth.type !== 'command') return { ok: false, error: 'That environment doesn’t sign in with a command.' };
       const held = blockedFor(p, project);
       if (held) return { ok: false, error: held };
+      if (!knownProject(p)) return { ok: false, error: unknownPath(p) };
+      await approveCommands(p, { envs: [env], tools: [] });
+      if (secrets.getSecret(p, env.auth.commandVar) && !secrets.commandApproved(p, env.auth.commandVar)) return { ok: false, error: 'Not run — the command wasn’t approved.' };
       const rt = runtimeValues(p);
       try {
-        const token = await commandToken(env.auth, env, { vars: vars(p), runtime: rt }, true);
+        await commandToken(env.auth, env, { vars: vars(p), runtime: rt }, true);
         syncRuntime(p, rt, 'token command');
-        return { ok: true, preview: `${token.slice(0, 6)}… (${token.length} characters)` };
+        // That it worked, not any of the token: the window never reads a secret.
+        return { ok: true };
       } catch (e) {
         return { ok: false, error: (e as Error).message };
       }
@@ -299,21 +389,29 @@ function startApp(): void {
 
     // ---- systems: APIs that belong together ---------------------------------
     const readSystem = (file: string): SystemRef => {
-      const def = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
+      let def: unknown;
+      try {
+        def = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
+      } catch (e) {
+        throw new Error(publicError(e, file));
+      }
       if (!isSystemFile(def)) throw new Error(`${path.basename(file)} isn’t an overapi workspace.`);
       const dir = path.dirname(file);
       return { path: file, title: def.title, name: def.name, description: def.description, instructions: def.instructions, signedInBy: def.signedInBy, members: def.members.map((m) => path.resolve(dir, m)) };
     };
-    const writeSystem = (sys: SystemRef) => {
+    /// `newMembers`: members the window added — only projects overapi knows.
+    const writeSystem = (sys: SystemRef, was: string[] = []) => {
       const dir = path.dirname(sys.path);
+      const known = st.listProjects();
+      const members = [...new Set(sys.members)].filter((m) => typeof m === 'string' && (was.includes(m) || isKnownProject(m, known)));
       const def: SystemDef = {
         overapiSystem: 1,
-        name: sys.name,
-        title: sys.title,
-        ...(sys.description ? { description: sys.description } : {}),
-        members: [...new Set(sys.members)].map((m) => path.relative(dir, m) || m),
-        ...(sys.signedInBy ? { signedInBy: sys.signedInBy } : {}),
-        ...(sys.instructions ? { instructions: sys.instructions } : {}),
+        name: String(sys.name),
+        title: String(sys.title),
+        ...(sys.description ? { description: String(sys.description) } : {}),
+        members: members.map((m) => path.relative(dir, m) || m),
+        ...(sys.signedInBy ? { signedInBy: String(sys.signedInBy) } : {}),
+        ...(sys.instructions ? { instructions: String(sys.instructions) } : {}),
       };
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(sys.path, JSON.stringify(def, null, 2) + '\n');
@@ -328,13 +426,14 @@ function startApp(): void {
       }),
     );
     handle('systems:load', (f) => {
+      if (!knownSystem(f)) return { ok: false, error: unknownPath(f) };
       try {
         const system = readSystem(f);
         const members = system.members.map((m) => {
           try {
             return { path: m, project: core.readProject(m) };
           } catch (e) {
-            return { path: m, error: (e as Error).message };
+            return { path: m, error: publicError(e, m) };
           }
         });
         return { ok: true, system, members };
@@ -349,7 +448,7 @@ function startApp(): void {
         let dir = path.join(root, name);
         for (let i = 2; fs.existsSync(dir); i++) dir = path.join(root, `${name}-${i}`);
         const file = path.join(dir, SYSTEM_FILE);
-        writeSystem({ path: file, title: title.trim() || 'System', name, members, signedInBy });
+        writeSystem({ path: file, title: String(title).trim() || 'System', name, members, signedInBy });
         st.rememberSystem(file);
         return { ok: true, path: file };
       } catch (e) {
@@ -357,8 +456,15 @@ function startApp(): void {
       }
     });
     handle('systems:save', (f, sys) => {
+      if (!knownSystem(f)) return { ok: false, error: unknownPath(f) };
       try {
-        writeSystem({ ...sys, path: f });
+        let was: string[] = [];
+        try {
+          was = readSystem(f).members;
+        } catch {
+          // Unreadable: only known projects join.
+        }
+        writeSystem({ ...sys, path: f }, was);
         return { ok: true };
       } catch (e) {
         return { ok: false, error: (e as Error).message };
@@ -366,6 +472,7 @@ function startApp(): void {
     });
     // Ungrouping: the system file goes, its APIs stay as they are.
     handle('systems:remove', (f) => {
+      if (!knownSystem(f)) return;
       st.forgetSystem(f);
       try {
         if (path.basename(f) === SYSTEM_FILE) fs.rmSync(f);
@@ -379,7 +486,7 @@ function startApp(): void {
     /// unless it's local, like any new one.
     handle('systems:editMember', (p, edit) => {
       try {
-        const project = core.readProject(p);
+        const project = readKnown(p);
         const at = project.envs.findIndex((e) => e.name === edit.env);
         const base = project.envs[0];
         const env: EnvDef =
@@ -404,13 +511,15 @@ function startApp(): void {
     handle('systems:install', async (f, envName) => {
       const bin = claudeBin();
       if (!bin) return { ok: false, error: 'The claude CLI isn’t installed (or isn’t on your PATH). Install Claude Code first.' };
+      if (!knownSystem(f)) return { ok: false, error: unknownPath(f) };
       let sys: SystemRef;
       try {
         sys = readSystem(f);
       } catch (e) {
         return { ok: false, error: (e as Error).message };
       }
-      const name = envName === 'default' ? sys.name : `${sys.name}-${envName}`.replace(/[^a-z0-9-]/gi, '-').toLowerCase();
+      // Cleaned like any server name: it goes before `--`, where "--x" is a flag.
+      const name = cleanServerName(envName === 'default' ? sys.name : `${sys.name}-${envName}`);
       const cmd = serveCommand();
       await runClaude(bin, ['mcp', 'remove', name, '--scope', 'user']);
       const r = await runClaude(bin, ['mcp', 'add', name, '--scope', 'user', '--', cmd.command, ...cmd.prefix, 'serve', f, '--env', envName]);
@@ -421,7 +530,7 @@ function startApp(): void {
     handle('systems:installs', (f) => st.installedFor(f));
     handle('systems:setEnabled', (p, toolIds, enabled) => {
       try {
-        const project = core.readProject(p);
+        const project = readKnown(p);
         project.tools = project.tools.map((t) => (toolIds.includes(t.id) ? { ...t, enabled } : t));
         saveFromApp(p, project);
         return { ok: true };
@@ -431,7 +540,7 @@ function startApp(): void {
     });
     handle('systems:hint', (p, toolId, param, text) => {
       try {
-        const project = core.readProject(p);
+        const project = readKnown(p);
         project.tools = project.tools.map((t) =>
           t.id !== toolId
             ? t
@@ -455,6 +564,8 @@ function startApp(): void {
       }
     });
 
+    /// Files picked to import, this session: the only ones import reads.
+    const importPicks = new Set<string>();
     handle('projects:pickImport', async () => {
       const pick = await dialog.showOpenDialog(win!, {
         title: 'Import an API',
@@ -465,7 +576,9 @@ function startApp(): void {
           { name: 'Any file', extensions: ['*'] },
         ],
       });
-      return pick.canceled ? null : (pick.filePaths[0] ?? null);
+      const f = pick.canceled ? null : (pick.filePaths[0] ?? null);
+      if (f) importPicks.add(f);
+      return f;
     });
 
     handle('projects:import', async ({ url, text, file }) => {
@@ -477,6 +590,8 @@ function startApp(): void {
           const r = await core.importFromUrl(url);
           return { ok: true, path: create(r.project), note: r.note };
         } else if (file) {
+          // Only a file the person picked to import, in this session.
+          if (!importPicks.has(file)) return { ok: false, error: 'Pick the file to import again.' };
           ref = path.basename(file);
           source = fs.readFileSync(file, 'utf8');
         }
@@ -494,7 +609,7 @@ function startApp(): void {
       try {
         core.readProject(pick.filePaths[0]);
       } catch (e) {
-        return { ok: false, error: (e as Error).message };
+        return { ok: false, error: publicError(e, pick.filePaths[0]) };
       }
       st.rememberProject(pick.filePaths[0]);
       return { ok: true, path: pick.filePaths[0] };
@@ -503,7 +618,7 @@ function startApp(): void {
     handle('projects:load', async (p) => {
       try {
         const { dropShadows, tidyNames } = await import('../shared/merge');
-        const cleaned = dropShadows(core.readProject(p));
+        const cleaned = dropShadows(readKnown(p));
         const tidy = tidyNames(cleaned.project);
         cleaned.project = tidy.project;
         if (tidy.renamed.length && !cleaned.removed.length && !cleaned.repaired.length) {
@@ -527,6 +642,7 @@ function startApp(): void {
       }
     });
     handle('projects:save', (p, project: Project) => {
+      if (!knownProject(p)) return { ok: false, error: unknownPath(p) };
       try {
         saveFromApp(p, project);
         return { ok: true };
@@ -537,6 +653,7 @@ function startApp(): void {
     handle('projects:forget', (p) => st.forgetProject(p));
     handle('projects:reveal', (p) => shell.showItemInFolder(p));
     handle('projects:export', async (p) => {
+      if (!knownProject(p)) return { ok: false, error: unknownPath(p) };
       const r = await dialog.showSaveDialog(win!, { title: 'Export the project', defaultPath: path.basename(path.dirname(p)) + '.overapi.json' });
       if (r.canceled || !r.filePath) return { ok: false };
       try {
@@ -547,14 +664,38 @@ function startApp(): void {
       }
     });
 
+    // Where each secret comes from. Beyond the app's own keychain, only for
+    // names the project on disk reads: the window can't probe this Mac's
+    // environment for whatever names it likes.
     handle('secrets:status', (p, names) => {
-      const local = core.varSource(p, {});
+      let referenced = new Set<string>();
+      try {
+        referenced = new Set(secretNames(readKnown(p)));
+      } catch {
+        // Unknown or unreadable: the keychain alone.
+      }
+      const local = knownProject(p) ? core.varSource(p, {}) : () => undefined;
       const fromEnv = core.varSource(undefined);
       return Object.fromEntries(
-        names.map((n): [string, SecretSource] => [n, secrets.getSecret(p, n) ? 'keychain' : fromEnv(n) ? 'env' : local(n) ? 'dotenv' : null]),
+        (Array.isArray(names) ? names : []).map((n): [string, SecretSource] => [n, secrets.getSecret(p, n) ? 'keychain' : !referenced.has(n) ? null : fromEnv(n) ? 'env' : local(n) ? 'dotenv' : null]),
       );
     });
-    handle('secrets:set', (p, name, value) => secrets.setSecret(p, name, value));
+    // A token command is run in a shell, so saving one is confirmed here,
+    // showing the command — the window alone can't put one in place.
+    handle('secrets:set', async (p, name, value) => {
+      let commands: string[] = [];
+      try {
+        commands = commandVarsOf(readKnown(p));
+      } catch {
+        // Unknown: saved, never run (commands run only once approved).
+      }
+      if (!value || !commands.includes(name)) return secrets.setSecret(p, name, value);
+      const ok = await confirm({ message: 'Save this command for sign-in tokens?', detail: `${path.basename(path.dirname(p))}/${path.basename(p)} runs it in your login shell for ${name}:\n\n${value}`, ok: 'Save' });
+      if (!ok) return { ok: false, error: 'Not saved.' };
+      const r = secrets.setSecret(p, name, value);
+      if (r.ok) secrets.approveCommand(p, name);
+      return r;
+    });
 
     // Values kept from responses, per project, for this run of the app:
     // the person's session, like a browser's. Not saved — a kept token
@@ -620,7 +761,7 @@ function startApp(): void {
     });
     handle('auth:status', (p, envName) => {
       const v = runtimeOf(p).get(core.loginKey(envName));
-      return v ? { signedIn: true, at: v.at, tail: v.value.slice(-4) } : { signedIn: false };
+      return v ? { signedIn: true, at: v.at } : { signedIn: false };
     });
     handle('auth:signIn', async (p, project, envName) => {
       const env = project.envs.find((e) => e.name === envName);
@@ -630,9 +771,9 @@ function startApp(): void {
       if (held) return { ok: false, error: held };
       const rt = runtimeValues(p);
       try {
-        const { token } = await core.signIn(project, env, auth, { vars: vars(p), runtime: rt, timeoutMs: st.getSettings().timeoutSec * 1000 });
+        await core.signIn(project, env, auth, { vars: vars(p), runtime: rt, timeoutMs: st.getSettings().timeoutSec * 1000 });
         syncRuntime(p, rt, 'sign-in');
-        return { ok: true, tail: token.slice(-4) };
+        return { ok: true };
       } catch (e) {
         return { ok: false, error: (e as Error).message };
       }
@@ -649,6 +790,7 @@ function startApp(): void {
       const tool = req.project.tools.find((t) => t.id === req.toolId);
       if (!env || !tool) return { ok: false, error: 'That request or environment is gone. Pick again.' };
       const entry = { id: randomUUID(), at: new Date().toISOString(), toolId: tool.id, toolName: tool.name, env: env.name, args: req.args, method: tool.method };
+      if (!blockedFor(req.path, req.project)) await approveCommands(req.path, { envs: [env], tools: [tool] });
       try {
         // The same path an agent's call takes: signs in first when the API
         // needs it, retries once on a 401, keeps what the request keeps.
@@ -734,10 +876,11 @@ function startApp(): void {
     });
     handle('seen:fill', async (p, toolId, envName) => {
       try {
-        const project = core.readProject(p);
+        const project = readKnown(p);
         const tool = project.tools.find((t) => t.id === toolId);
         const env = project.envs.find((e) => e.name === envName) ?? (project.envs.length === 1 ? project.envs[0] : undefined);
         if (!tool || !env) return { ok: false, error: `${project.title} has no ${envName} environment, or that request is gone.` };
+        if (!blockedFor(p, project)) await approveCommands(p, { envs: [env], tools: [tool] });
         const rt = runtimeValues(p);
         const { peer, flush } = peers();
         const { result: r } = await core.callTool(project, tool, env, tool.example ?? {}, { vars: vars(p), runtime: rt, peer, timeoutMs: st.getSettings().timeoutSec * 1000, blocked: () => blockedFor(p, project) }).finally(flush);
@@ -816,6 +959,7 @@ function startApp(): void {
       if (!bin) return { ok: false, error: 'Asking needs the claude CLI (Claude Code). Install it, or use “Call a tool” to try tools by hand.' };
       if (asking.size >= 3) return { ok: false, error: 'Three questions are already being answered — stop one first.' };
       const { startAskServer, runAsk } = await import('./ask');
+      if (!knownProject(p) && !knownSystem(p)) return { ok: false, error: unknownPath(p) };
       let title: string;
       let srv: Awaited<ReturnType<typeof startAskServer>>;
       try {
@@ -888,9 +1032,26 @@ function startApp(): void {
         return { ok: false as const, error: (e as Error).message };
       }
     };
+    /// stdio servers the person said may start, this session: exactly as approved.
+    const approvedStarts = new Set<string>();
     handle('mcp:connect', async (req) => {
       await session?.close();
       session = null;
+      // Starting a stdio server runs a program: the person sees exactly
+      // which, and says yes, in main's own dialog.
+      let start: ReturnType<typeof stdioStart> = null;
+      if (req.kind === 'stdio') {
+        start = stdioStart(req);
+        if (!start) return { ok: false, error: 'Give the command that starts the server.' };
+        const key = stdioKey(start);
+        if (!approvedStarts.has(key)) {
+          const ok = await confirm({ message: 'Start this program as an MCP server?', detail: `It runs on this Mac with your permissions.\n\n${describeStdio(start, process.cwd())}`, ok: 'Start it' });
+          if (!ok) return { ok: false, error: 'Not started.' };
+          approvedStarts.add(key);
+        }
+      } else if (req.kind === 'self' && !knownProject(req.path)) {
+        return { ok: false, error: unknownPath(req.path) };
+      }
       try {
         const onToolsChanged = () => emit({ type: 'mcp:toolsChanged' });
         if (req.kind === 'self') {
@@ -900,8 +1061,12 @@ function startApp(): void {
           // sent in Requests works here too.
           const server = core.createServer({ project: core.liveProject(req.path), envName: req.env, vars: vars(req.path), watchMs: 1500, runtime: runtimeValues(req.path), peer: peers().peer });
           session = await McpSession.connect({ kind: 'self', server, label: req.env }, { onToolsChanged });
+        } else if (start) {
+          session = await McpSession.connect({ kind: 'stdio', ...start }, { onToolsChanged });
+        } else if (req.kind === 'http') {
+          session = await McpSession.connect({ kind: 'http', url: String(req.url), headers: req.headers }, { onToolsChanged });
         } else {
-          session = await McpSession.connect(req, { onToolsChanged });
+          return { ok: false, error: 'Not a way to connect.' };
         }
       } catch (e) {
         session = null;
@@ -948,7 +1113,7 @@ function startApp(): void {
       const { serverName, serveArgs } = await import('../shared/install');
       let project: Project;
       try {
-        project = core.readProject(p);
+        project = readKnown(p);
       } catch (e) {
         return { ok: false, error: (e as Error).message };
       }
@@ -988,7 +1153,7 @@ function startApp(): void {
     handle('projects:rename', async (p, title) => {
       let project: Project;
       try {
-        project = core.readProject(p);
+        project = readKnown(p);
       } catch (e) {
         return { ok: false, error: (e as Error).message };
       }
@@ -1033,6 +1198,7 @@ function startApp(): void {
     // of the keychain, its history, its place in the list — and, if asked,
     // its folder goes to the Trash (recoverable), not gone for good.
     handle('projects:delete', async (p, { trash }) => {
+      if (!knownProject(p)) return { ok: false, error: unknownPath(p) };
       const removed: string[] = [];
       for (const envName of Object.keys(st.installedFor(p))) {
         const r = await claudeRemove(p, envName);
@@ -1044,7 +1210,9 @@ function startApp(): void {
       runtimes.delete(p);
       if (trash) {
         try {
-          await shell.trashItem(path.dirname(p));
+          // Its folder only when overapi made it, under the projects folder;
+          // a project opened from elsewhere loses its file, not its repo.
+          await shell.trashItem(trashTarget(p, st.getSettings().projectsDir));
         } catch (e) {
           return { ok: false, error: `Removed from overapi, but the folder couldn’t be moved to the Trash: ${(e as Error).message}` };
         }
@@ -1274,7 +1442,7 @@ function startApp(): void {
     // not tools: try them first, as with any new request.
     handle('traffic:addNew', async (p) => {
       try {
-        const project = core.readProject(p);
+        const project = readKnown(p);
         const env = project.envs.find((e) => recTarget.startsWith(e.baseUrl.replace(/\/+$/, ''))) ?? project.envs[0];
         const calls = within(recorded, env?.baseUrl).filter((c) => !c.error);
         if (!calls.length) return { ok: false, error: 'Nothing recorded yet.' };
@@ -1392,7 +1560,7 @@ function startApp(): void {
     const { scenarioFromCalls } = await import('../shared/scenario');
     handle('scenario:fromRecording', (p, name) => {
       try {
-        const project = core.readProject(p);
+        const project = readKnown(p);
         const env = project.envs.find((e) => recTarget && recTarget.startsWith(e.baseUrl.replace(/\/+$/, ''))) ?? project.envs[0];
         const calls = within(recorded, env?.baseUrl).filter((c) => !c.error && !c.replayOf);
         if (!calls.length) return { ok: false, error: 'Nothing recorded for this API yet. Record traffic first, then save it as a test.' };
@@ -1408,6 +1576,7 @@ function startApp(): void {
       const sc = project.scenarios?.find((s) => s.id === scenarioId);
       const env = project.envs.find((e) => e.name === envName);
       if (!sc || !env) return { ok: false, error: 'That scenario or environment is gone.' };
+      if (!blockedFor(p, project)) await approveCommands(p, { envs: [env], tools: project.tools });
       try {
         const { peer, flush } = peers();
         const run = await core.runScenario(project, sc, env, {
@@ -1436,6 +1605,8 @@ function startApp(): void {
       // A public host gets a polite load at most, whatever the page asked for.
       const { isPrivateHost, PUBLIC_LOAD_LIMITS } = await import('../shared/network');
       if (!isPrivateHost(env.baseUrl)) opts = { ...opts, users: Math.min(opts.users, PUBLIC_LOAD_LIMITS.users), durationSec: Math.min(opts.durationSec, PUBLIC_LOAD_LIMITS.durationSec) };
+      if (loadAbort) return { ok: false, error: 'A load test is already running. Stop it first.' };
+      if (!blockedFor(p, project)) await approveCommands(p, { envs: [env], tools: project.tools });
       if (loadAbort) return { ok: false, error: 'A load test is already running. Stop it first.' };
       loadAbort = new AbortController();
       try {
@@ -1498,7 +1669,7 @@ function startApp(): void {
     const renew = async (p: string, envName: string, hops = 0): Promise<{ ok: true; renewed: string; title: string; note: string } | { ok: false; error: string; manual?: boolean }> => {
       let project: Project;
       try {
-        project = core.readProject(p);
+        project = readKnown(p);
       } catch (e) {
         return { ok: false, error: (e as Error).message };
       }
@@ -1509,7 +1680,7 @@ function startApp(): void {
         const via = env.auth;
         const peerPath = [via.path, ...st.listProjects()].find((x) => {
           try {
-            return !!x && core.readProject(x).name === via.api;
+            return knownProject(x) && core.readProject(x).name === via.api;
           } catch {
             return false;
           }
@@ -1611,7 +1782,7 @@ function startApp(): void {
       if (!DEV_URL || !url.startsWith(DEV_URL)) e.preventDefault();
     });
     if (DEV_URL) void win.loadURL(DEV_URL);
-    else void win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
+    else void win.loadFile(RENDERER);
     win.on('closed', () => (win = null));
   }
 

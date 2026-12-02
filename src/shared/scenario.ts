@@ -10,9 +10,9 @@
 // change — timestamps, counts, ids — and a test that fails on them is a
 // test people stop running.
 
-import type { Capture, Project } from './project';
+import { isLoginTool, varPrefix, type Capture, type Project, type ToolDef } from './project';
 import type { RecordedCall } from './recording';
-import { argsFromCall, toolForCall, type GraphEdge } from './graph';
+import { argsFromCall, toolForCall, withoutSecretArgs, type GraphEdge } from './graph';
 import { parsePath } from './capture';
 
 export type Shape =
@@ -164,19 +164,32 @@ export function shapeExample(s: Shape | undefined): unknown {
 
 const MAX_STEPS = 60;
 
+/// A request that signs in: the environment's login, or one at an auth path.
+const AUTH_PATH = /(^|\/)(log-?in|sign-?in|auth|oauth2?|token|sessions?)(\/|$)/i;
+const isAuthTool = (project: Project, tool: ToolDef) => project.envs.some((e) => isLoginTool(tool, e)) || AUTH_PATH.test(tool.path);
+
 /// A scenario from recorded calls: each call this API has a request for
 /// becomes a step, repeats of the same read are folded, and every value an
 /// earlier response handed a later request (the graph's data links) becomes
-/// a saved variable. Credentials are left to the environment's sign-in.
+/// a saved variable. Credentials are left to the environment's sign-in:
+/// a sign-in request's recorded body is dropped for its saved example, and
+/// anything named like a secret becomes `${NAME}` — never the file.
 export function scenarioFromCalls(project: Project, calls: RecordedCall[], edges: GraphEdge[], basePath: string, name: string): Scenario {
   const steps: ScenarioStep[] = [];
   const stepOf = new Map<string, number>();
   const seen = new Map<string, number>();
   const ordered = [...calls].filter((c) => !c.error).sort((a, b) => a.at.localeCompare(b.at));
+  const prefix = varPrefix(project.name);
   for (const c of ordered) {
     const tool = toolForCall(project, c, basePath);
     if (!tool) continue;
     const args = argsFromCall(tool, c, basePath);
+    if (isAuthTool(project, tool)) {
+      for (const k of ['body', ...tool.params.filter((x) => x.in === 'body').map((x) => x.name)]) {
+        delete args[k];
+        if (tool.example && k in tool.example) args[k] = tool.example[k];
+      }
+    }
     // Values that came out of an earlier step: pass them along.
     for (const e of edges) {
       if (e.to !== c.id || e.auth) continue;
@@ -190,6 +203,7 @@ export function scenarioFromCalls(project: Project, calls: RecordedCall[], edges
       if (!from.saves.some((s) => s.var === v)) from.saves.push({ var: v, from: e.fromHeader ? 'header' : 'body', path: e.fromPath });
       args[hit[0]] = `{{${v}}}`;
     }
+    Object.assign(args, withoutSecretArgs(args, prefix).args);
     const key = `${tool.id} ${JSON.stringify(args)}`;
     if (tool.safety === 'read' && seen.has(key)) {
       stepOf.set(c.id, seen.get(key)!);

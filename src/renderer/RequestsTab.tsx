@@ -1621,7 +1621,7 @@ function FlowEditor({ tool, set, producers }: { tool: ToolDef; set: (fn: (t: Too
                   className="btn"
                   onClick={async () => {
                     const r = await window.overapi.invoke('auth:signIn', path!, p, env!.name);
-                    if (r.ok) say(`Signed in — token ends ••••${r.tail}.`);
+                    if (r.ok) say('Signed in.');
                     else say(r.error, true);
                     refresh();
                   }}

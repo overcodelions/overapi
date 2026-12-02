@@ -6,7 +6,7 @@ import type { AuthSpec, BodyMode, HttpMethod, ParamDef, Project, ToolDef } from 
 import { emptyProject, slug, toolId, varPrefix } from '../../shared/project';
 import { nameFromRoute, snake, uniqueNames, clamp, distinctNames } from '../../shared/naming';
 import { infer, inferScalar } from '../schema';
-import { safetyFor } from '../../shared/safety';
+import { graphqlSafety, isGraphqlRequest, safetyFor } from '../../shared/safety';
 
 type Obj = Record<string, any>;
 
@@ -55,8 +55,15 @@ export function importPostman(doc: Obj, ref?: string): Project {
       params.push({ name: h.key, in: 'header', required: false, description: text(h.description) || undefined, schema: { type: 'string' } });
     }
     let bodyMode: BodyMode = 'none';
+    let gql: { query: string; operationName?: string } | undefined;
     const body = req.body as Obj | undefined;
-    if (body?.mode === 'raw' && body.raw) {
+    const rawGql = body?.mode === 'raw' && body.raw ? rawGraphql(String(body.raw)) : undefined;
+    if (rawGql) {
+      // A GraphQL request written as raw JSON: the query stays fixed, as in graphql mode.
+      bodyMode = 'graphql';
+      gql = { query: rawGql.query, ...(rawGql.operationName ? { operationName: rawGql.operationName } : {}) };
+      for (const [k, v] of Object.entries(rawGql.variables ?? {})) params.push({ name: k, in: 'body', required: false, schema: v === null ? {} : infer([v]) });
+    } else if (body?.mode === 'raw' && body.raw) {
       let json: unknown;
       try {
         // "{{var}}" inside quotes is a string; a bare {{var}} could be anything.
@@ -89,6 +96,7 @@ export function importPostman(doc: Obj, ref?: string): Project {
       }
     } else if (body?.mode === 'graphql' && body.graphql?.query) {
       bodyMode = 'graphql';
+      gql = { query: String(body.graphql.query) };
       let variables: Record<string, unknown> = {};
       try {
         variables = JSON.parse(String(body.graphql.variables || '{}').replace(/\{\{[^}]+\}\}/g, 'null')) as Record<string, unknown>;
@@ -103,12 +111,13 @@ export function importPostman(doc: Obj, ref?: string): Project {
       name: name ? clamp(snake(name)) || nameFromRoute(method, path) : nameFromRoute(method, path),
       description: [name && `${name}.`, described, folder.length ? `(${folder.join(' / ')})` : ''].filter(Boolean).join(' ').slice(0, 1000),
       enabled: true,
-      safety: safetyFor(method, path),
+      // GraphQL is classed by its operation, not its address.
+      safety: gql ? graphqlSafety(gql.query, gql.operationName) : safetyFor(method, path, { mode: bodyMode, schema: params.find((p) => p.in === 'body' && p.name === 'body')?.schema }),
       method,
       path,
       params,
       bodyMode,
-      ...(bodyMode === 'graphql' ? { graphql: { query: String(body!.graphql.query) } } : {}),
+      ...(gql ? { graphql: gql } : {}),
       origin: { summary: name, tags: folder.length ? folder : undefined },
     };
   });
@@ -180,6 +189,18 @@ function authFrom(a: Obj | undefined, projectName: string): AuthSpec {
     return { type: 'apiKey', in: get('in') === 'query' ? 'query' : 'header', name: String(get('key') ?? 'X-API-Key'), valueVar: `${prefix}_API_KEY` };
   }
   return { type: 'none' };
+}
+
+function rawGraphql(raw: string): { query: string; operationName?: string; variables?: Record<string, unknown> } | undefined {
+  let v: unknown;
+  try {
+    v = JSON.parse(raw.replace(/"\{\{[^}]+\}\}"/g, '""').replace(/\{\{[^}]+\}\}/g, 'null'));
+  } catch {
+    return undefined;
+  }
+  if (!isGraphqlRequest(v)) return undefined;
+  const variables = v.variables && typeof v.variables === 'object' && !Array.isArray(v.variables) ? v.variables : undefined;
+  return { query: v.query, operationName: typeof v.operationName === 'string' && v.operationName ? v.operationName : undefined, variables };
 }
 
 function text(v: unknown): string {

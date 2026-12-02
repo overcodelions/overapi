@@ -128,7 +128,7 @@ function toolFrom(method: HttpMethod, path: string, op: Obj, shared: Obj[], swag
   }
 
   const name = op.operationId ? nameFromOperationId(String(op.operationId)) : nameFromRoute(method, path);
-  const safety: Safety = op['x-overapi-safety'] ?? safetyFor(method, path);
+  const safety: Safety = op['x-overapi-safety'] ?? safetyFor(method, path, { mode: bodyMode, schema: params.find((p) => p.in === 'body' && p.name === 'body')?.schema });
   return {
     id: toolId(method, path),
     name,
@@ -176,15 +176,31 @@ function swagger2ParamSchema(p: Obj): JsonSchema {
 }
 
 /// allOf of objects, flattened — the usual "Base + extra fields" pattern.
-function mergeAllOf(s: Obj): Obj {
+/// Memoised: resolved refs are shared objects, so a chain of allOfs that
+/// each name the next twice would otherwise be walked 2^n times.
+const merged = new WeakMap<object, Obj>();
+function mergeAllOf(s: Obj, depth = 0): Obj {
   if (!Array.isArray(s?.allOf)) return s ?? {};
-  const out: Obj = { type: 'object', properties: {}, required: [] };
-  for (const part of s.allOf.map(mergeAllOf)) {
-    Object.assign(out.properties, part.properties ?? {});
-    out.required.push(...(part.required ?? []));
+  const done = merged.get(s);
+  if (done) return done;
+  if (depth > 32) return { type: 'object' };
+  const props: [string, unknown][] = [];
+  const required: unknown[] = [];
+  for (const part of s.allOf.map((p: Obj) => mergeAllOf(p, depth + 1))) {
+    props.push(...Object.entries((part?.properties ?? {}) as Obj));
+    required.push(...(Array.isArray(part?.required) ? part.required : []));
   }
-  for (const [k, v] of Object.entries(s)) if (k !== 'allOf') out[k] = v;
+  // fromEntries defines keys; assignment would treat "__proto__" as the prototype.
+  const out: Obj = { type: 'object', properties: Object.fromEntries(props), required };
+  for (const [k, v] of Object.entries(s)) if (k !== 'allOf') setKey(out, k, v);
+  merged.set(s, out);
   return out;
+}
+
+/// Sets a key as an own property, even "__proto__".
+function setKey(o: Obj, k: string, v: unknown): void {
+  if (k === '__proto__') Object.defineProperty(o, k, { value: v, enumerable: true, writable: true, configurable: true });
+  else o[k] = v;
 }
 
 function authFrom(doc: Obj, swagger2: boolean, projectName: string): AuthSpec {
@@ -279,9 +295,14 @@ function trimText(s: unknown, max: number): string {
   return t.length > max ? `${t.slice(0, max - 1)}…` : t;
 }
 
+/// Past this many objects resolved, a spec is a ref bomb, not an API.
+const MAX_NODES = 500_000;
+
 /// Resolves local `#/...` refs in place of themselves. A ref back into its
 /// own ancestry becomes a plain object with a note, so a self-referencing
-/// schema (a tree, a linked list) cannot recurse forever.
+/// schema (a tree, a linked list) cannot recurse forever. Each ref and each
+/// object is resolved once and shared after, so a chain of refs that each
+/// name the next twice stays linear rather than doubling per link.
 export function deref(root: Obj): unknown {
   const resolve = (pointer: string): unknown => {
     if (!pointer.startsWith('#/')) return undefined;
@@ -289,20 +310,42 @@ export function deref(root: Obj): unknown {
       .slice(2)
       .split('/')
       .map((s) => s.replace(/~1/g, '/').replace(/~0/g, '~'))
-      .reduce<unknown>((acc, key) => (acc && typeof acc === 'object' ? (acc as Obj)[key] : undefined), root);
+      .reduce<unknown>((acc, key) => (acc && typeof acc === 'object' && Object.hasOwn(acc, key) ? (acc as Obj)[key] : undefined), root);
   };
+  const byRef = new Map<string, unknown>();
+  const byNode = new WeakMap<object, unknown>();
+  const open = new WeakSet<object>();
+  let nodes = 0;
   const walk = (node: unknown, stack: string[]): unknown => {
-    if (Array.isArray(node)) return node.map((n) => walk(n, stack));
     if (!node || typeof node !== 'object') return node;
+    const seen = byNode.get(node);
+    if (seen !== undefined) return seen;
+    if (open.has(node)) return { type: 'object', description: 'Recursive.' };
+    if (++nodes > MAX_NODES) throw new Error(`The spec expands to more than ${MAX_NODES.toLocaleString('en-US')} objects once its $refs are resolved. It is too large, or built to blow up; overapi won't import it.`);
     const o = node as Obj;
-    if (typeof o.$ref === 'string') {
-      if (stack.includes(o.$ref)) return { type: 'object', description: `Recursive (${o.$ref.split('/').pop()}).` };
-      const target = resolve(o.$ref);
-      if (target === undefined) return { description: `Unresolved reference ${o.$ref}.` };
-      return walk(target, [...stack, o.$ref]);
+    if (!Array.isArray(o) && typeof o.$ref === 'string') {
+      const ref = o.$ref;
+      if (stack.includes(ref)) return { type: 'object', description: `Recursive (${ref.split('/').pop()}).` };
+      if (byRef.has(ref)) return byRef.get(ref);
+      const target = resolve(ref);
+      if (target === undefined) return { description: `Unresolved reference ${ref}.` };
+      // Its target is being resolved right now, around this ref: cut here, and
+      // don't remember the cut as what the ref means.
+      if (target && typeof target === 'object' && open.has(target)) return { type: 'object', description: `Recursive (${ref.split('/').pop()}).` };
+      const out = walk(target, [...stack, ref]);
+      byRef.set(ref, out);
+      return out;
     }
-    const out: Obj = {};
-    for (const [k, v] of Object.entries(o)) out[k] = walk(v, stack);
+    open.add(node);
+    let out: unknown;
+    if (Array.isArray(o)) out = o.map((n) => walk(n, stack));
+    else {
+      const obj: Obj = {};
+      for (const [k, v] of Object.entries(o)) setKey(obj, k, walk(v, stack));
+      out = obj;
+    }
+    open.delete(node);
+    byNode.set(node, out);
     return out;
   };
   return walk(root, []);
