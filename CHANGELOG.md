@@ -7,6 +7,50 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-01
+
+A security release. Updating is recommended, especially if you open
+projects other people wrote.
+
+### Security
+- **Projects from other people:** a secret reached through a `{{var}}`, a
+  test step or a borrowed sign-in no longer gets past the approval check
+  (#60, #61, #62). The review shows the real host (#73); a symlinked `.env`
+  is refused (#74); secret names are validated (#72).
+- **Requests:** redirects are followed only on the same origin, so API keys
+  and custom auth headers never go to another host (#63). `.` and `..` path
+  arguments are refused (#81); bodies are capped at 20 MB (#82); OAuth's
+  reserved parameters are locked and token URLs must be https (#83);
+  encoded secrets are scrubbed from responses (#84).
+- **Agents:** GraphQL recorded in a HAR imports with its query fixed and
+  mutations as writes, and a POST whose whole body the agent writes is no
+  longer a read by its path alone (#64). SOAP element names are checked (#80).
+- **AI runs:** codex runs without your config or MCP servers, in an empty
+  folder (#65). The Ask server's key stays off the command line (#88).
+  Spec links a docs page or model points to are fetched from the docs site
+  only (#87).
+- **The app:** the main process resolves projects and paths itself, and asks
+  before starting an MCP program or saving a token command (#66-#70).
+  Electron fuses are on (#71).
+- **Recording:** Chrome is driven over a pipe, with no debugging port (#85);
+  the explorer checks link addresses (#76); the read-only guard covers
+  popups and service workers (#77); other websites can't use the recorder
+  (#86); *Save as test* keeps secrets out of the project file (#75).
+- **Importers:** fixed exponential slowdowns in WSDL detection and `$ref` /
+  YAML alias expansion (#78, #79); `__proto__` keys are safe (#89).
+- **CI:** least-privilege workflow tokens (#90).
+
+### Changed
+- Approving a project, starting a stdio MCP server and saving a token command
+  each confirm in a dialog. Token commands saved before this release confirm
+  once on first use.
+- Sign-in checks say *Got a token* or *Signed in* instead of showing part of
+  the token.
+- Reading a service's source code needs claude.
+- Tests saved from a recording use `${VAR}` placeholders for secrets.
+- A Chrome window left open from before restarting overapi must be quit
+  before recording again.
+
 ## [0.1.0] - 2026-11-15
 
 ### Added
@@ -84,5 +128,6 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   open only over https; the recorder answers only localhost; requests with a
   client certificate get their own connection.
 
-[Unreleased]: https://github.com/overcodelions/overapi/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/overcodelions/overapi/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/overcodelions/overapi/releases/tag/v0.1.1
 [0.1.0]: https://github.com/overcodelions/overapi/releases/tag/v0.1.0
