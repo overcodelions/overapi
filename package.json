@@ -1,6 +1,6 @@
 {
   "name": "overapi",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Turn the API you can't rewrite into tools your agents can safely use. Import a spec, a traffic capture or a Postman collection, curate it, and serve it as an MCP server.",
   "license": "Apache-2.0",

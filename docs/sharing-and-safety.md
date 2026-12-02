@@ -34,7 +34,7 @@ acme-orders/
 A project you didn't write — a clone, or a pull that changed it — could send your secrets somewhere new: a different base URL, a different sign-in, a different header. So overapi holds them back until you've looked:
 
 - A project is **new to you**, or its addresses, sign-in or the secret names it reads **changed outside the app** → its secrets are held back, in the app and for agents served through the app.
-- overapi shows a summary: where each environment sends requests, how each signs in, which secret names it reads, and anything **worth a second look** — a sign-in borrowed and sent to another host, a token command, a sign-in page that isn't https, a client certificate, a delete not marked destructive, a request marked read-only that can change data, a file upload from your Mac. **Allow** it, and it runs with your secrets.
+- overapi shows a summary: where each environment sends requests, how each signs in, which secret names it reads, and anything **worth a second look** — a sign-in borrowed and sent to another host, a token command, a sign-in page that isn't https, a client certificate, a delete not marked destructive, a request marked read-only that can change data, a file upload from your Mac. **Allow** it and confirm in the dialog that follows, which shows the project as it is on disk, and it runs with your secrets.
 - **Your own edits** in the app keep a project approved. A project that uses no secrets isn't asked about.
 
 Run straight from the CLI (`overapi serve path/to/overapi.json`), overapi trusts the file you hand it: choosing to run it is the approval.
@@ -61,6 +61,6 @@ Each finding has a severity. Critical ones block publishing to your team until t
 - OAuth sign-in pages open only over https.
 - The recorder answers only on localhost.
 - While **Explore for me** runs, only reads leave the recording window.
-- AI runs use your own claude or codex CLI and login, with file-reading tools only.
+- AI runs use your own claude or codex CLI and login, without your MCP servers, settings or hooks. claude gets file-reading tools only; codex runs in its read-only sandbox in an empty folder, with documents passed inline. Reading source code uses claude only.
 
 Found a way around any of this? Please report it privately — see [SECURITY.md](../SECURITY.md).

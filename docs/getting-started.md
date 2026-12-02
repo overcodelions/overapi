@@ -8,7 +8,7 @@ Download the Mac app from [the latest release](https://github.com/overcodelions/
 
 overapi needs no account. Projects live in `~/overapi` by default, and secrets in your macOS keychain.
 
-**Optional, but worth it:** the AI steps — *Make it agent-ready*'s descriptions, *Try as an agent*, reading docs or source code — use your own [Claude Code](https://claude.com/claude-code) or Codex CLI and its login. Without one, everything else still works.
+**Optional, but worth it:** the AI steps — *Make it agent-ready*'s descriptions, *Try as an agent*, reading docs or source code — use your own [Claude Code](https://claude.com/claude-code) or Codex CLI and its login (reading source code needs Claude Code). Without one, everything else still works.
 
 ## 2. Bring an API in
 
