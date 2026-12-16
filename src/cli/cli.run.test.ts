@@ -8,6 +8,7 @@
 // stdio server transport is swapped for an in-memory pair so `serve` can be
 // driven by an MCP client in this process.
 
+import pkg from '../../package.json';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
@@ -177,7 +178,7 @@ describe('run(): help, version, import', () => {
   it('help and version', async () => {
     expect((await cli([])).stdout).toContain('Usage:');
     expect((await cli(['-h'])).stdout).toContain('overapi load <overapi.json> --scenario <name>');
-    expect(await cli(['--version'])).toMatchObject({ code: 0, stdout: '0.1.0\n' });
+    expect(await cli(['--version'])).toMatchObject({ code: 0, stdout: `${pkg.version}\n` });
   });
 
   it('a command with --help prints help instead of reading a file called --help', async () => {

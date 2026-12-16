@@ -17,6 +17,7 @@ import type { Peer } from '../core/flow';
 import { isSystemFile } from '../shared/system';
 import { heldBack } from '../core/trust';
 import { usesSecrets } from '../shared/trust';
+import { VERSION } from '../core/version';
 import { isPrivateHost, PUBLIC_LOAD_LIMITS } from '../shared/network';
 import { liveProject, readProject, writeProject } from '../core/projectFile';
 import { varSource, type VarSource, withKeychain } from '../core/vars';
@@ -26,8 +27,6 @@ import { envVars, offered, varPrefix, type Project } from '../shared/project';
 import { forEnv, scanProject, type Severity } from '../shared/scan';
 import { runLoad, runScenario, LOAD_LIMITS } from '../core/scenario';
 import type { ScenarioRun } from '../shared/scenario';
-
-const VERSION = '0.1.0';
 
 const HELP = `overapi ${VERSION} — turn an existing API into MCP tools
 

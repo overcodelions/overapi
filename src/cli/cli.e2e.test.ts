@@ -5,6 +5,7 @@
 // folder and run with plain Node, so nothing here depends on a prior
 // `npm run build` or on tsx being installed.
 
+import pkg from '../../package.json';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
@@ -129,7 +130,10 @@ const BROKEN_SCENARIO = {
 
 beforeAll(async () => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'overapi-cli-e2e-'));
-  cli = path.join(tmp, 'overapi-cli.cjs');
+  // Laid out as it ships: package.json two folders up, where the version is read.
+  cli = path.join(tmp, 'app', 'dist', 'cli', 'index.cjs');
+  fs.mkdirSync(path.dirname(cli), { recursive: true });
+  fs.copyFileSync(path.join(ROOT, 'package.json'), path.join(tmp, 'app', 'package.json'));
   await build({
     entryPoints: [path.join(ROOT, 'src', 'cli', 'index.ts')],
     bundle: true,
@@ -166,7 +170,7 @@ describe('overapi basics', () => {
     for (const f of ['--version', '-v']) {
       const r = await runCli([f]);
       expect(r.code).toBe(0);
-      expect(r.stdout.trim()).toBe('0.1.0');
+      expect(r.stdout.trim()).toBe(pkg.version);
     }
   });
 

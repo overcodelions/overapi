@@ -7,6 +7,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-16
+
+### Fixed
+- `overapi --version` and `--help` report the installed version. 0.1.1 said
+  0.1.0, which failed checks that compare it with the release tag.
+- When overapi connects to an MCP server, it announces its real version
+  instead of a fixed 0.2.0.
+
 ## [0.1.1] - 2026-12-01
 
 A security release. Updating is recommended, especially if you open
@@ -128,6 +136,7 @@ projects other people wrote.
   open only over https; the recorder answers only localhost; requests with a
   client certificate get their own connection.
 
-[Unreleased]: https://github.com/overcodelions/overapi/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/overcodelions/overapi/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/overcodelions/overapi/releases/tag/v0.1.2
 [0.1.1]: https://github.com/overcodelions/overapi/releases/tag/v0.1.1
 [0.1.0]: https://github.com/overcodelions/overapi/releases/tag/v0.1.0

@@ -16,6 +16,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { ToolListChangedNotificationSchema, type Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { VERSION } from './version';
 
 export type McpTarget =
   | { kind: 'self'; server: Server; label: string }
@@ -53,7 +54,7 @@ export class McpSession {
   }
 
   static async connect(target: McpTarget, opts: { onToolsChanged?: () => void; timeoutMs?: number } = {}): Promise<McpSession> {
-    const client = new Client({ name: 'overapi', version: '0.2.0' });
+    const client = new Client({ name: 'overapi', version: VERSION });
     const session = new McpSession(client);
     if (opts.onToolsChanged) {
       client.setNotificationHandler(ToolListChangedNotificationSchema, async () => opts.onToolsChanged?.());
