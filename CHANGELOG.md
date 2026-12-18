@@ -7,13 +7,20 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
-## [0.1.2] - 2026-12-16
+## [0.1.2] - 2026-12-18
 
 ### Fixed
 - `overapi --version` and `--help` report the installed version. 0.1.1 said
   0.1.0, which failed checks that compare it with the release tag.
 - When overapi connects to an MCP server, it announces its real version
   instead of a fixed 0.2.0.
+
+### Security
+- Updated `cross-spawn` to 7.1.2 and the updater's `semver` to 7.8.6. The
+  `cross-spawn` advisories affect Windows only.
+- Updated the build and test tools (`tar`, `minimatch`, `vitest`, `vite`) past
+  their open advisories. The `vite` one needs a dev server reachable over the
+  network; overapi's listens on localhost only.
 
 ## [0.1.1] - 2026-12-01
 
