@@ -15,6 +15,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   checks each connection and each redirect where it connects, so DNS
   rebinding doesn't get around it. Off by default.
 
+### Security
+- Updated `hono` to 4.13.28 and the development-only `axios` to 1.23.0, past their
+  open advisories. The `hono` one is in its Lambda adapters, which overapi
+  doesn't use.
+
 ## [0.1.2] - 2026-12-18
 
 ### Fixed
