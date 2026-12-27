@@ -7,6 +7,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+- `OVERAPI_PUBLIC_ONLY=1` for hosts that run overapi for other people: nothing
+  the process opens can reach a private, loopback or link-local address. It
+  checks each connection and each redirect where it connects, so DNS
+  rebinding doesn't get around it. Off by default.
+
 ## [0.1.2] - 2026-12-18
 
 ### Fixed

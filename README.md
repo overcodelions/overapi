@@ -135,6 +135,7 @@ Services that belong together — the APIs of one product — grouped, with **on
 - A project from someone else — a clone, a pull that changed where it sends things or how it signs in — can't use your secrets until you've reviewed where they'd go and allowed it: in the app, and for agents through the app's `serve`. Your own edits keep a project approved, and one with nothing secret isn't asked about. (Run straight from the CLI, overapi trusts the file you hand it — running it is the choice.)
 - Token commands only come from your keychain, only files you pick are uploaded, and agents' own arguments can't name secrets. OAuth sign-in pages open only over https, and the recorder answers only localhost.
 - AI runs use your own CLI and login, with file-reading tools only.
+- Running overapi for other people's projects? Set `OVERAPI_PUBLIC_ONLY=1` and nothing it opens can reach a private address: not your cloud's metadata endpoint, not the database next door, not localhost. Each connection and each redirect is checked where it connects, so changing what a name resolves to later doesn't get around the check. It's off by default, because your own projects usually point at exactly those addresses. See [docs/cli.md](docs/cli.md#running-it-for-others).
 
 <p align="center">
   <img alt="Review Acme Billing before it uses your secrets: where staging and production send requests, how each signs in, the secret names it reads, and two things worth a second look" src="docs/screenshots/review-secrets.png" width="100%" />

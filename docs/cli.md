@@ -97,6 +97,23 @@ overapi load <overapi.json> --scenario <name> [--env <name>] [--users 10] [--dur
 
 Load-tests a scenario's reads; it never sends writes. A public host needs `--i-have-permission` and is held to 5 users for 30 seconds. Point it at the wrong environment and it's the easiest way to hurt a real API — in the app it's off until you turn it on in Settings › General.
 
+## Running it for others
+
+If overapi runs on a host that serves other people's projects, a project's base URL, or a redirect from it, could point at that host's own network: a cloud metadata address such as `169.254.169.254`, a database on the private network, or the machine itself. Set `OVERAPI_PUBLIC_ONLY=1` to block that:
+
+```sh
+OVERAPI_PUBLIC_ONLY=1 overapi serve project/overapi.json --env production
+```
+
+With it set, every command in that process can only connect to public internet addresses:
+
+- **Every address a name resolves to must be public.** The connection then goes to the address that was checked, so a name that resolves somewhere else on the next request still can't get through.
+- **Addresses written as numbers are checked as well.** This covers IPv6 forms that wrap an IPv4 address, such as `::ffff:127.0.0.1`.
+- **Every redirect is checked again**, and credentials are dropped when a redirect goes to another origin.
+- **Refused ranges:** loopback, private, link-local, shared (CGNAT), unique-local, multicast, documentation and reserved ranges.
+
+A refused request fails with "isn't a public address". It's off unless set to exactly `1`, because your own projects usually point at localhost or a private network.
+
 ## In CI
 
 overapi isn't on npm yet, so CI builds it from a checkout:
