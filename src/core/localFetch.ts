@@ -3,6 +3,7 @@
 // else, certificates are checked as usual: this never applies off-machine.
 
 import https from 'node:https';
+import { publicFetch, publicOnly, refuseLiteral, socketGuard } from './publicOnly';
 
 const LOCAL = /^(localhost|127\.\d+\.\d+\.\d+|\[::1\]|::1)$/i;
 
@@ -16,6 +17,8 @@ export function isLocalHttps(url: string): boolean {
 }
 
 export const localFetch: typeof fetch = (input, init) => {
+  // Public addresses only: every request is checked where it connects.
+  if (publicOnly()) return publicFetch(input, init);
   const url = String(input instanceof Request ? input.url : input);
   if (!isLocalHttps(url)) return fetch(input, init);
   return nodeFetch({ rejectUnauthorized: false })(input, init);
@@ -36,13 +39,14 @@ export const nodeFetch =
   (input, init) => {
     const url = String(input instanceof Request ? input.url : input);
     return new Promise<Response>((resolve, reject) => {
+      if (publicOnly()) refuseLiteral(new URL(url));
       const headers: Record<string, string> = {};
       new Headers(init?.headers).forEach((v, k) => (headers[k] = v));
       // A client certificate gets its own connection: a pooled one may have
       // been opened with other credentials (another passphrase, a cert since
       // replaced), and would be reused without asking.
       const own = !!(tls.cert || tls.key || tls.pfx);
-      const req = https.request(url, { method: init?.method ?? 'GET', headers, ...tls, ...(own ? { agent: false } : {}), signal: init?.signal ?? undefined }, (res) => {
+      const req = https.request(url, { method: init?.method ?? 'GET', headers, ...tls, ...(own ? { agent: false } : {}), ...socketGuard(), signal: init?.signal ?? undefined }, (res) => {
         const chunks: Buffer[] = [];
         let size = 0;
         let settled = false;
