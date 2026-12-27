@@ -18,6 +18,7 @@ import { isSystemFile } from '../shared/system';
 import { heldBack } from '../core/trust';
 import { usesSecrets } from '../shared/trust';
 import { VERSION } from '../core/version';
+import { installPublicOnly } from '../core/publicOnly';
 import { isPrivateHost, PUBLIC_LOAD_LIMITS } from '../shared/network';
 import { liveProject, readProject, writeProject } from '../core/projectFile';
 import { varSource, type VarSource, withKeychain } from '../core/vars';
@@ -95,6 +96,8 @@ function selfCommand(): ServeCommand {
 }
 
 async function main(argv: string[]): Promise<void> {
+  // OVERAPI_PUBLIC_ONLY=1: nothing this process opens may reach a private address.
+  installPublicOnly();
   const args = [...argv];
   const cmd = args.shift();
   // `overapi import --help` is asking, not naming a file called --help.
