@@ -7,6 +7,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-26
+
 ### Added
 - `OVERAPI_PUBLIC_ONLY=1` for hosts that run overapi for other people: nothing
   the process opens can reach a private, loopback or link-local address. It
@@ -149,7 +151,8 @@ projects other people wrote.
   open only over https; the recorder answers only localhost; requests with a
   client certificate get their own connection.
 
-[Unreleased]: https://github.com/overcodelions/overapi/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/overcodelions/overapi/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/overcodelions/overapi/releases/tag/v0.2.0
 [0.1.2]: https://github.com/overcodelions/overapi/releases/tag/v0.1.2
 [0.1.1]: https://github.com/overcodelions/overapi/releases/tag/v0.1.1
 [0.1.0]: https://github.com/overcodelions/overapi/releases/tag/v0.1.0
